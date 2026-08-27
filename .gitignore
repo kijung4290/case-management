@@ -5,6 +5,7 @@ __pycache__/
 *.py[cod]
 .pytest_cache/
 .streamlit/secrets.toml
+*.cmbak
 
 # 실제 대상자 자료는 버전 관리하지 않습니다.
 대상자/*

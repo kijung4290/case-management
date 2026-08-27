@@ -3,7 +3,7 @@ from dataclasses import dataclass
 
 import pytest
 
-from scripts import context_manager, llm_client
+from scripts import context_manager, llm_client, workflow_manager
 
 
 @dataclass
@@ -230,10 +230,13 @@ def test_stale_proposal_cannot_overwrite_newer_context(tmp_path, monkeypatch):
 def test_ask_redacts_context_and_restores_answer(tmp_path, monkeypatch):
     subject = context_manager.create_subject("홍길동", "CASE-003", root=tmp_path)
     (subject / "맥락.md").write_text(complete_context("연락처 010-1111-2222"), encoding="utf-8")
+    workflow_manager.create_goal(subject, "홍길동의 식생활 안정", measure="주간 식사 횟수")
 
     def fake_answer(provider, context, question):
         assert "홍길동" not in context
         assert "010-1111-2222" not in context
+        assert "주간 식사 횟수" in context
+        assert "담당자_구조화_업무기록" in context
         token = next(value for value in context.split() if value.startswith("⟦CFM_") and "대상자명" in value)
         return f"{token}의 추가 정보는 [확인 필요]입니다."
 
@@ -251,3 +254,16 @@ def test_source_filename_does_not_escape_subject(tmp_path):
     assert saved.name == "상담_.txt"
     assert second.name == "상담__2.txt"
     assert saved.read_bytes() == b"hello"
+
+
+def test_list_source_files_returns_regular_files_newest_first(tmp_path):
+    subject = context_manager.create_subject("대상자", "CASE-005", root=tmp_path)
+    first = context_manager.save_source_file(subject, "첫자료.txt", b"first")
+    second = context_manager.save_source_file(subject, "둘째자료.txt", b"second")
+    first.touch()
+    second.touch()
+
+    listed = context_manager.list_source_files(subject)
+
+    assert {path.name for path in listed} == {"첫자료.txt", "둘째자료.txt"}
+    assert all(path.parent == subject / "원본자료" for path in listed)

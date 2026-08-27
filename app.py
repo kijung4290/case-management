@@ -2,19 +2,84 @@
 
 from __future__ import annotations
 
+import html
+import difflib
 import json
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 import streamlit as st
 
-from scripts import context_manager, document_manager, llm_client, vision
+from scripts import backup_manager, context_manager, document_manager, llm_client, vision, workflow_manager
 from scripts.extractors import SUPPORTED_EXTENSIONS, extract_file
 
 
 APP_TITLE = "사례 맥락 기록실"
 UPLOAD_EXTENSIONS = sorted({suffix.lstrip(".") for suffix in SUPPORTED_EXTENSIONS} | {suffix.lstrip(".") for suffix in vision.IMAGE_EXTENSIONS})
+CASE_STATUSES = ("접수", "진행", "점검", "종결 검토", "종결", "보관")
+CONTACT_METHODS = ("방문", "내방", "전화", "온라인", "기관협의", "기타")
+
+
+def _escape(value: Any) -> str:
+    return html.escape(str(value or ""), quote=True)
+
+
+def _date_text(value: Any, empty: str = "기록 없음") -> str:
+    raw = str(value or "").strip()
+    if not raw:
+        return empty
+    try:
+        return date.fromisoformat(raw[:10]).strftime("%Y.%m.%d")
+    except ValueError:
+        return raw[:16]
+
+
+def _record_value(record: dict[str, Any], *keys: str, default: Any = "") -> Any:
+    for key in keys:
+        value = record.get(key)
+        if value not in (None, "", []):
+            return value
+    return default
+
+
+def _status_badge_class(status: str) -> str:
+    if status in {"종결", "보관"}:
+        return "case-badge--warning"
+    if status in {"위험", "기한 초과"}:
+        return "case-badge--danger"
+    return "case-badge--active"
+
+
+def _diff_summary(before: str, after: str) -> tuple[int, int, int, int]:
+    changes = list(difflib.ndiff(before.splitlines(), after.splitlines()))
+    added = sum(1 for line in changes if line.startswith("+ "))
+    removed = sum(1 for line in changes if line.startswith("- "))
+    needs_check = after.count("확인 필요")
+    conflicts = after.count("[정보 상충")
+    return added, removed, needs_check, conflicts
+
+
+def _render_line_diff(before: str, after: str) -> None:
+    rendered: list[str] = []
+    for line in difflib.ndiff(before.splitlines(), after.splitlines()):
+        prefix, value = line[:2], _escape(line[2:])
+        if prefix == "+ ":
+            css, marker = "case-diff-add", "+ "
+        elif prefix == "- ":
+            css, marker = "case-diff-remove", "− "
+        elif prefix == "  ":
+            css, marker = "case-diff-same", "  "
+        else:
+            continue
+        rendered.append(f'<span class="case-diff-line {css}">{marker}{value or " "}</span>')
+    st.markdown('<div class="case-diff">' + "".join(rendered) + "</div>", unsafe_allow_html=True)
+
+
+@st.cache_data(show_spinner=False)
+def _docx_bytes(subject_dir: str, document_path: str, modified_ns: int) -> bytes:
+    del modified_ns  # 파일이 바뀌면 캐시 키가 달라지도록 인자로만 사용한다.
+    return document_manager.export_document_to_docx(subject_dir, document_path)
 
 
 def _apply_style() -> None:
@@ -22,31 +87,114 @@ def _apply_style() -> None:
         """
         <style>
         :root {
-          --case-ink: #18333b;
-          --case-green: #2e6653;
-          --case-fog: #eef4f1;
-          --case-paper: #fcfdfb;
-          --case-amber: #b76f18;
-          --case-line: #bfd0c8;
+          --case-ink: #17323a;
+          --case-muted: #5e716e;
+          --case-green: #2f6855;
+          --case-green-deep: #245343;
+          --case-mint: #ddeae5;
+          --case-fog: #edf3f0;
+          --case-paper: #f7faf8;
+          --case-white: #ffffff;
+          --case-amber: #a76318;
+          --case-amber-soft: #fff2dd;
+          --case-danger: #a6403a;
+          --case-danger-soft: #fbe9e7;
+          --case-blue: #315f78;
+          --case-line: #c8d5d1;
+          --case-shadow: 0 10px 30px rgba(23, 50, 58, .07);
+        }
+        html, body, [class*="css"] {
+          font-family: "Pretendard", "Noto Sans KR", "Malgun Gothic", sans-serif;
         }
         .stApp { background: var(--case-paper); color: var(--case-ink); }
-        h1, h2, h3 { color: var(--case-ink); letter-spacing: -0.035em; }
-        h1 { font-family: "KoPub Batang", "Noto Serif KR", serif; font-weight: 700; }
-        [data-testid="stSidebar"] { background: #e9f0ed; border-right: 1px solid var(--case-line); }
-        [data-testid="stSidebar"] h2 { font-family: "KoPub Batang", "Noto Serif KR", serif; }
-        .case-masthead { border-left: 5px solid var(--case-green); padding: .25rem 0 .35rem 1rem; margin: .25rem 0 1.5rem; }
-        .case-masthead .eyebrow { color: var(--case-green); font-size: .72rem; font-weight: 800; letter-spacing: .14em; text-transform: uppercase; }
-        .case-masthead p { margin: .35rem 0 0; color: #536862; }
-        .case-slip { background: var(--case-fog); border: 1px solid var(--case-line); padding: .8rem 1rem; margin: 0 0 1rem; }
-        .case-slip strong { color: var(--case-green); }
-        div[data-testid="stAlert"] { border-radius: 3px; }
-        div[data-testid="stFileUploaderDropzone"] { border-color: var(--case-line); background: #f7faf8; }
-        .stButton > button[kind="primary"] { background: var(--case-green); border-color: var(--case-green); }
-        .stButton > button { border-radius: 3px; }
+        .block-container { max-width: 1440px; padding-top: 1.4rem; padding-bottom: 4rem; }
+        h1, h2, h3 { color: var(--case-ink); letter-spacing: -0.035em; line-height: 1.35; }
+        h1, .case-display { font-family: "KoPub Batang", "Noto Serif KR", "Batang", serif; font-weight: 700; }
+        h2 { margin-top: 1.5rem; }
+        p, li, label, input, textarea, button { font-size: 1rem; }
+        [data-testid="stSidebar"] { background: #e8f0ed; border-right: 1px solid var(--case-line); }
+        [data-testid="stSidebar"] > div:first-child { padding-top: 1.1rem; }
+        [data-testid="stSidebar"] h1,
+        [data-testid="stSidebar"] h2 { font-family: "KoPub Batang", "Noto Serif KR", "Batang", serif; }
+        [data-testid="stSidebar"] [role="radiogroup"] label {
+          border-radius: 8px; padding: .35rem .55rem; margin-bottom: .12rem;
+        }
+        [data-testid="stSidebar"] [role="radiogroup"] label:has(input:checked) {
+          background: rgba(47, 104, 85, .11); color: var(--case-green-deep); font-weight: 750;
+        }
+        .case-brand { padding: .15rem .2rem 1rem; }
+        .case-brand .case-display { font-size: 1.34rem; letter-spacing: -.04em; }
+        .case-brand small { display: block; color: var(--case-muted); margin-top: .2rem; }
+        .case-masthead { border-left: 5px solid var(--case-green); padding: .15rem 0 .3rem 1rem; margin: .25rem 0 1.25rem; }
+        .case-masthead .eyebrow, .case-kicker {
+          color: var(--case-green); font-family: "IBM Plex Mono", Consolas, monospace;
+          font-size: .72rem; font-weight: 800; letter-spacing: .11em; text-transform: uppercase;
+        }
+        .case-masthead p { margin: .3rem 0 0; color: var(--case-muted); }
+        .case-header {
+          position: relative; overflow: hidden; background: var(--case-white);
+          border: 1px solid var(--case-line); border-radius: 12px; padding: 1.25rem 1.35rem;
+          box-shadow: var(--case-shadow); margin: .35rem 0 1.15rem;
+        }
+        .case-header::before {
+          content: ""; position: absolute; left: 0; top: 0; bottom: 0; width: 6px;
+          background: var(--case-green);
+        }
+        .case-header-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 1rem; }
+        .case-header h1 { font-size: 1.65rem; margin: .14rem 0 .24rem; }
+        .case-header-meta { color: var(--case-muted); font-size: .94rem; }
+        .case-stat-row { display: grid; grid-template-columns: repeat(4, minmax(120px, 1fr)); gap: .65rem; margin-top: 1rem; }
+        .case-stat { background: var(--case-fog); border-radius: 8px; padding: .72rem .8rem; }
+        .case-stat span { display: block; color: var(--case-muted); font-size: .76rem; margin-bottom: .16rem; }
+        .case-stat strong { font-size: .98rem; color: var(--case-ink); }
+        .case-badge { display: inline-flex; align-items: center; border-radius: 999px; padding: .28rem .62rem; font-size: .78rem; font-weight: 800; white-space: nowrap; }
+        .case-badge--active { color: var(--case-green-deep); background: var(--case-mint); }
+        .case-badge--warning { color: #75430d; background: var(--case-amber-soft); }
+        .case-badge--danger { color: #7e302c; background: var(--case-danger-soft); }
+        .case-slip { background: var(--case-fog); border: 1px solid var(--case-line); border-radius: 8px; padding: .82rem 1rem; margin: 0 0 1rem; }
+        .case-slip strong { color: var(--case-green-deep); }
+        .case-panel { background: var(--case-white); border: 1px solid var(--case-line); border-radius: 10px; padding: 1rem 1.05rem; margin-bottom: .8rem; }
+        .case-panel h3 { margin: 0 0 .55rem; font-size: 1.03rem; }
+        .case-thread { position: relative; margin: .2rem 0 .2rem .4rem; padding-left: 1.35rem; }
+        .case-thread::before { content: ""; position: absolute; left: .28rem; top: .35rem; bottom: .2rem; width: 2px; background: var(--case-line); }
+        .case-thread-item { position: relative; padding: 0 0 1.1rem .45rem; }
+        .case-thread-item::before {
+          content: ""; position: absolute; left: -1.16rem; top: .3rem; width: .62rem; height: .62rem;
+          border-radius: 50%; background: var(--case-white); border: 3px solid var(--case-green);
+        }
+        .case-thread-item time { color: var(--case-green-deep); font-family: "IBM Plex Mono", Consolas, monospace; font-size: .76rem; font-weight: 800; }
+        .case-thread-item strong { display: block; margin: .12rem 0; }
+        .case-thread-item p { margin: .08rem 0; color: var(--case-muted); font-size: .92rem; }
+        .case-empty { border: 1px dashed var(--case-line); border-radius: 10px; padding: 1.25rem; color: var(--case-muted); text-align: center; }
+        .case-diff { font-family: "IBM Plex Mono", Consolas, monospace; font-size: .82rem; line-height: 1.55; }
+        .case-diff-line { display: block; padding: .12rem .45rem; white-space: pre-wrap; overflow-wrap: anywhere; }
+        .case-diff-add { background: #e5f2eb; border-left: 3px solid var(--case-green); }
+        .case-diff-remove { background: var(--case-danger-soft); border-left: 3px solid var(--case-danger); text-decoration: line-through; }
+        .case-diff-same { color: var(--case-muted); border-left: 3px solid transparent; }
+        .case-privacy { display: flex; gap: .5rem; align-items: center; color: var(--case-muted); font-size: .78rem; padding: .55rem .1rem; }
+        div[data-testid="stAlert"] { border-radius: 8px; }
+        div[data-testid="stFileUploaderDropzone"] { border-color: var(--case-line); background: var(--case-white); border-radius: 10px; }
+        div[data-testid="stForm"] { background: rgba(255,255,255,.7); border-color: var(--case-line); border-radius: 10px; }
+        .stButton > button[kind="primary"] { background: var(--case-green); border-color: var(--case-green); color: white; }
+        .stButton > button[kind="primary"]:hover { background: var(--case-green-deep); border-color: var(--case-green-deep); }
+        .stButton > button, .stDownloadButton > button { border-radius: 7px; min-height: 2.7rem; font-weight: 700; }
+        [data-baseweb="tab-list"] { gap: .25rem; border-bottom: 1px solid var(--case-line); }
+        [data-baseweb="tab"] { min-height: 3rem; padding-left: .8rem; padding-right: .8rem; }
+        [data-baseweb="tab-highlight"] { background-color: var(--case-green); }
         .history-line { border-left: 2px solid var(--case-line); padding: .05rem 0 1rem 1rem; margin-left: .35rem; }
-        .history-line small { color: #657a73; }
+        .history-line small { color: var(--case-muted); }
         :focus-visible { outline: 3px solid #d99a44 !important; outline-offset: 2px; }
-        @media (max-width: 640px) { .case-masthead { margin-bottom: 1rem; } }
+        @media (max-width: 900px) {
+          .case-stat-row { grid-template-columns: repeat(2, minmax(110px, 1fr)); }
+          .case-header-top { display: block; }
+          .case-header .case-badge { margin-top: .55rem; }
+        }
+        @media (max-width: 640px) {
+          .block-container { padding-top: .75rem; }
+          .case-masthead { margin-bottom: 1rem; }
+          .case-stat-row { grid-template-columns: 1fr 1fr; }
+          .case-header { padding: 1rem; }
+        }
         @media (prefers-reduced-motion: reduce) { * { scroll-behavior: auto !important; transition: none !important; } }
         </style>
         """,
@@ -80,7 +228,8 @@ def _subject_caption(subject: Path) -> str:
     try:
         info = context_manager.load_subject_info(subject)
         case_number = info.get("사례관리번호", "번호 없음")
-        return f"{subject.name} · {case_number}"
+        status = info.get("사례상태", "진행")
+        return f"{subject.name} · {case_number} · {status}"
     except context_manager.ContextError:
         return subject.name
 
@@ -110,25 +259,62 @@ def _create_subject_form() -> None:
                 st.error(str(exc))
 
 
-def _select_subject() -> tuple[Path | None, str]:
-    st.sidebar.header("작업 서랍")
-    provider_name = st.sidebar.selectbox(
-        "AI 제공자",
-        ("gemini", "openai"),
-        format_func=lambda value: "Gemini" if value == "gemini" else "OpenAI",
+def _sidebar_navigation() -> str:
+    st.sidebar.markdown(
+        '<div class="case-brand"><div class="case-display">사례 맥락 기록실</div>'
+        '<small>사람의 변화와 다음 일을 잇는 기록</small></div>',
+        unsafe_allow_html=True,
     )
+    return st.sidebar.radio(
+        "주요 메뉴",
+        ("오늘의 업무", "대상자 기록", "전체 서류", "백업·설정"),
+        label_visibility="collapsed",
+        key="main_nav",
+    )
+
+
+def _select_subject() -> tuple[Path | None, str]:
     subjects = context_manager.list_subjects()
     if not subjects:
         st.sidebar.info("먼저 새 대상자를 만드세요.")
         _create_subject_form()
+        with st.sidebar.expander("AI 설정"):
+            provider_name = st.selectbox(
+                "사용할 AI",
+                ("gemini", "openai"),
+                format_func=lambda value: "Gemini" if value == "gemini" else "OpenAI",
+            )
         return None, provider_name
-    names = [item.name for item in subjects]
+    search = st.sidebar.text_input(
+        "대상자 찾기",
+        placeholder="이름 또는 사례번호",
+        key="subject_search",
+    ).strip().casefold()
+    filtered = []
+    for subject in subjects:
+        caption = _subject_caption(subject)
+        if not search or search in caption.casefold():
+            filtered.append(subject)
+    if not filtered:
+        st.sidebar.warning("검색 결과가 없습니다.")
+        filtered = subjects
+    names = [item.name for item in filtered]
     remembered = st.session_state.get("selected_subject")
     index = names.index(remembered) if remembered in names else 0
-    selected = st.sidebar.selectbox("대상자", subjects, index=index, format_func=_subject_caption)
+    selected = st.sidebar.selectbox("현재 대상자", filtered, index=index, format_func=_subject_caption)
     st.session_state["selected_subject"] = selected.name
     _create_subject_form()
-    st.sidebar.caption("자료와 맥락은 이 컴퓨터의 대상자 폴더에만 저장됩니다.")
+    with st.sidebar.expander("AI 설정"):
+        provider_name = st.selectbox(
+            "사용할 AI",
+            ("gemini", "openai"),
+            format_func=lambda value: "Gemini" if value == "gemini" else "OpenAI",
+        )
+        st.caption("AI는 선택한 작업에서 동의한 뒤에만 호출됩니다.")
+    st.sidebar.markdown(
+        '<div class="case-privacy">🔒 실제 사례자료는 이 컴퓨터에만 저장됩니다.</div>',
+        unsafe_allow_html=True,
+    )
     return selected, provider_name
 
 
@@ -146,6 +332,566 @@ def _render_history(subject: Path) -> None:
             f'{record.get("결정", "자동 반영(이전 버전)")}</small></div>',
             unsafe_allow_html=True,
         )
+
+
+def _case_header(subject: Path) -> None:
+    info = context_manager.load_subject_info(subject)
+    consultations = workflow_manager.list_consultations(subject)
+    actions = workflow_manager.list_actions(subject)
+    open_actions = [item for item in actions if str(item.get("status", "open")) not in {"completed", "cancelled"}]
+    latest = consultations[-1] if consultations else {}
+    last_contact = _record_value(latest, "consulted_at", "상담일시", "date")
+    next_contact = _record_value(latest, "next_contact_date", "다음상담일")
+    status = str(info.get("사례상태") or info.get("status") or "진행")
+    manager = str(info.get("담당자") or "미지정")
+    case_number = str(info.get("사례관리번호") or "번호 없음")
+    important = bool(info.get("중요표시") or info.get("important"))
+    badge_label = f"★ 중요 · {status}" if important else status
+    st.markdown(
+        '<section class="case-header">'
+        '<div class="case-header-top"><div>'
+        '<div class="case-kicker">CURRENT CASE FILE</div>'
+        f'<h1>{_escape(info.get("대상자이름", subject.name))}</h1>'
+        f'<div class="case-header-meta">사례번호 {_escape(case_number)}　·　담당자 {_escape(manager)}</div>'
+        '</div>'
+        f'<span class="case-badge {_status_badge_class(status)}">{_escape(badge_label)}</span></div>'
+        '<div class="case-stat-row">'
+        f'<div class="case-stat"><span>최근 상담</span><strong>{_escape(_date_text(last_contact))}</strong></div>'
+        f'<div class="case-stat"><span>다음 상담</span><strong>{_escape(_date_text(next_contact, "미정"))}</strong></div>'
+        f'<div class="case-stat"><span>남은 다음 행동</span><strong>{len(open_actions)}건</strong></div>'
+        f'<div class="case-stat"><span>보관 원본</span><strong>{len(context_manager.list_source_files(subject))}건</strong></div>'
+        '</div></section>',
+        unsafe_allow_html=True,
+    )
+
+
+def _render_consultation_timeline(subject: Path, limit: int = 8) -> None:
+    records = workflow_manager.list_consultations(subject, limit=limit, newest_first=True)
+    if not records:
+        st.markdown('<div class="case-empty">상담기록이 없습니다. 첫 상담기록을 작성해 보세요.</div>', unsafe_allow_html=True)
+        return
+    items: list[str] = []
+    for record in records:
+        consulted_at = _record_value(record, "consulted_at", "상담일시", "date")
+        method = _record_value(record, "방식", "method", "상담방법", default="상담")
+        facts = _record_value(record, "confirmed_facts", "확인사실", "facts", default="확인된 사실 기록 없음")
+        next_action = _record_value(record, "next_action", "다음행동")
+        action_html = f'<p><b>다음 행동</b> · {_escape(next_action)}</p>' if next_action else ""
+        items.append(
+            '<div class="case-thread-item">'
+            f'<time>{_escape(_date_text(consulted_at))}</time>'
+            f'<strong>{_escape(method)}</strong>'
+            f'<p>{_escape(facts)}</p>{action_html}</div>'
+        )
+    st.markdown('<div class="case-thread">' + "".join(items) + "</div>", unsafe_allow_html=True)
+
+
+def _consultation_as_text(record: dict[str, Any]) -> str:
+    lines = [
+        "# 상담기록",
+        f"- 상담일시: {record.get('상담일시', '')}",
+        f"- 방식: {record.get('방식', '')}",
+        f"- 장소: {record.get('장소', '') or '[확인 필요]'}",
+        f"- 참석자: {', '.join(record.get('참석자', [])) or '[확인 필요]'}",
+        "",
+        "## 당사자 주요 발언",
+        str(record.get("당사자발언", "") or "[확인 필요]"),
+        "",
+        "## 확인된 사실",
+        str(record.get("확인사실", "") or "[확인 필요]"),
+        "",
+        "## 담당자 관찰",
+        str(record.get("담당자관찰", "") or "[확인 필요]"),
+        "",
+        "## 제공·연계 서비스",
+        ", ".join(record.get("제공서비스", [])) or "없음",
+        "",
+        "## 합의 내용",
+        str(record.get("합의내용", "") or "[확인 필요]"),
+        "",
+        "## 다음 행동",
+        str(record.get("다음행동", "") or "없음"),
+        f"- 기한: {record.get('기한', '') or '미정'}",
+        f"- 다음 상담일: {record.get('다음상담일', '') or '미정'}",
+    ]
+    return "\n".join(lines).strip()
+
+
+def _consultation_tab(subject: Path, provider_name: str) -> None:
+    st.markdown(
+        '<div class="case-slip"><strong>상담 직후 3분 기록</strong> · 사실과 관찰을 나눠 적고, 합의한 다음 행동을 남깁니다.</div>',
+        unsafe_allow_html=True,
+    )
+    with st.form(f"consultation_form_{subject.name}", clear_on_submit=True):
+        date_col, time_col, method_col = st.columns((1, 1, 1))
+        with date_col:
+            consulted_date = st.date_input("상담일", value=date.today())
+        with time_col:
+            consulted_time = st.time_input("상담시간", value=datetime.now().time().replace(second=0, microsecond=0))
+        with method_col:
+            method = st.selectbox("상담 방법", CONTACT_METHODS)
+        place_col, attendees_col = st.columns(2)
+        with place_col:
+            place = st.text_input("상담 장소", placeholder="예: 복지관 상담실")
+        with attendees_col:
+            attendees_raw = st.text_input("참석자", placeholder="쉼표로 구분")
+        client_words = st.text_area("당사자 주요 발언", height=110, placeholder="당사자가 직접 표현한 말과 욕구")
+        confirmed_facts = st.text_area("확인된 사실", height=120, placeholder="날짜, 사건, 서비스 이용 등 확인된 내용")
+        observation = st.text_area("담당자 관찰", height=100, placeholder="사실과 구분해 관찰 내용을 기록")
+        service_col, agreement_col = st.columns(2)
+        with service_col:
+            services_raw = st.text_area("제공·연계 서비스", height=95, placeholder="쉼표로 구분")
+        with agreement_col:
+            agreement = st.text_area("합의한 내용", height=95)
+        next_action = st.text_input("다음 행동", placeholder="예: 주거복지센터에 연계 가능 여부 확인")
+        due_enabled, next_contact_enabled = st.columns(2)
+        with due_enabled:
+            has_due = st.checkbox("다음 행동 기한 지정")
+            due_date = st.date_input("행동 기한", value=date.today() + timedelta(days=7), disabled=not has_due)
+        with next_contact_enabled:
+            has_next_contact = st.checkbox("다음 상담일 지정")
+            next_contact_date = st.date_input("다음 상담일", value=date.today() + timedelta(days=14), disabled=not has_next_contact)
+        consent = st.checkbox(
+            f"저장 후 이름 등 개인정보를 가린 기록을 {provider_name}로 보내 맥락 검토안을 만듭니다.",
+            key=f"consultation_ai_consent_{subject.name}_{provider_name}",
+        )
+        save_col, ai_col = st.columns(2)
+        with save_col:
+            save_only = st.form_submit_button("상담기록 저장", use_container_width=True)
+        with ai_col:
+            save_and_analyze = st.form_submit_button(
+                "저장하고 맥락 검토안 만들기",
+                type="primary",
+                disabled=not consent,
+                use_container_width=True,
+            )
+    if save_only or save_and_analyze:
+        record = {
+            "상담일시": datetime.combine(consulted_date, consulted_time).astimezone().isoformat(timespec="minutes"),
+            "방식": method,
+            "장소": place.strip(),
+            "참석자": [value.strip() for value in attendees_raw.split(",") if value.strip()],
+            "당사자발언": client_words.strip(),
+            "확인사실": confirmed_facts.strip(),
+            "담당자관찰": observation.strip(),
+            "제공서비스": [value.strip() for value in services_raw.split(",") if value.strip()],
+            "합의내용": agreement.strip(),
+            "다음행동": next_action.strip(),
+            "기한": due_date.isoformat() if has_due else "",
+            "다음상담일": next_contact_date.isoformat() if has_next_contact else "",
+        }
+        try:
+            proposal = None
+            if save_and_analyze:
+                provider = llm_client.get_provider(provider_name)
+                proposal = context_manager.prepare_context_update(
+                    subject,
+                    _consultation_as_text(record),
+                    f"{consulted_date.isoformat()} {method} 상담기록",
+                    provider,
+                    input_type="구조화 상담기록",
+                    context_style="자유형",
+                    generate_change_review=True,
+                )
+            saved = workflow_manager.add_consultation(subject, record)
+            if next_action.strip():
+                workflow_manager.create_action(
+                    subject,
+                    next_action,
+                    due_date if has_due else None,
+                    source_consultation_id=str(saved.get("id", "")),
+                )
+            if proposal is not None:
+                st.session_state[_pending_key(subject)] = proposal
+                st.session_state[_editor_key(subject)] = proposal["제안맥락"]
+                st.success("상담기록을 저장하고 맥락 검토안을 만들었습니다. ‘자료·맥락’에서 확인하세요.")
+            else:
+                st.success("상담기록을 저장했습니다.")
+            st.rerun()
+        except (ValueError, workflow_manager.WorkflowError, llm_client.LLMError, context_manager.ContextError) as exc:
+            st.error(str(exc))
+
+    st.divider()
+    st.subheader("상담 흐름")
+    _render_consultation_timeline(subject, limit=20)
+
+
+def _render_actions(subject: Path, *, show_create: bool = True, limit: int | None = None) -> None:
+    info = context_manager.load_subject_info(subject)
+    if show_create:
+        with st.expander("다음 행동 추가", expanded=not workflow_manager.list_actions(subject, status="pending")):
+            with st.form(f"create_action_{subject.name}", clear_on_submit=True):
+                title = st.text_input("할 일", placeholder="예: 주거복지센터에 연계 가능 여부 확인")
+                due_col, assignee_col = st.columns(2)
+                with due_col:
+                    has_due = st.checkbox("기한 지정", value=True, key=f"action_due_enabled_{subject.name}")
+                    due = st.date_input("기한", value=date.today() + timedelta(days=7), disabled=not has_due)
+                with assignee_col:
+                    assignee = st.text_input("담당자", value=str(info.get("담당자", "")))
+                notes = st.text_area("메모", height=80)
+                create = st.form_submit_button("다음 행동 저장", type="primary", use_container_width=True)
+            if create:
+                try:
+                    workflow_manager.create_action(
+                        subject,
+                        title,
+                        due if has_due else None,
+                        assignee=assignee,
+                        notes=notes,
+                    )
+                    st.success("다음 행동을 저장했습니다.")
+                    st.rerun()
+                except (ValueError, workflow_manager.WorkflowError) as exc:
+                    st.error(str(exc))
+    actions = workflow_manager.list_actions(subject, status="pending")
+    if limit is not None:
+        actions = actions[:limit]
+    if not actions:
+        st.markdown('<div class="case-empty">남아 있는 다음 행동이 없습니다.</div>', unsafe_allow_html=True)
+        return
+    for action in actions:
+        due_raw = str(action.get("due_date", ""))
+        overdue = bool(due_raw and due_raw < date.today().isoformat())
+        badge = "기한 초과" if overdue else (f"기한 {_date_text(due_raw, '미정')}" if due_raw else "기한 미정")
+        with st.container(border=True):
+            title_col, badge_col = st.columns((4, 1))
+            with title_col:
+                st.markdown(f"**{action.get('title', '')}**")
+                details = [str(action.get("assignee", "")).strip(), str(action.get("notes", "")).strip()]
+                st.caption(" · ".join(value for value in details if value) or "담당자·메모 없음")
+            with badge_col:
+                st.markdown(
+                    f'<span class="case-badge {"case-badge--danger" if overdue else "case-badge--active"}">{_escape(badge)}</span>',
+                    unsafe_allow_html=True,
+                )
+            complete_col, postpone_col = st.columns(2)
+            with complete_col:
+                if st.button("완료", key=f"complete_{subject.name}_{action['id']}", type="primary", use_container_width=True):
+                    try:
+                        workflow_manager.complete_action(subject, str(action["id"]))
+                        st.rerun()
+                    except (ValueError, workflow_manager.WorkflowError) as exc:
+                        st.error(str(exc))
+            with postpone_col:
+                with st.popover("기한 연기", use_container_width=True):
+                    minimum = date.today() + timedelta(days=1)
+                    if due_raw:
+                        try:
+                            minimum = max(minimum, date.fromisoformat(due_raw) + timedelta(days=1))
+                        except ValueError:
+                            pass
+                    new_due = st.date_input("새 기한", value=minimum, key=f"postpone_date_{action['id']}")
+                    reason = st.text_input("연기 사유", key=f"postpone_reason_{action['id']}")
+                    if st.button("새 기한 저장", key=f"postpone_save_{action['id']}", use_container_width=True):
+                        try:
+                            workflow_manager.postpone_action(subject, str(action["id"]), new_due, reason=reason)
+                            st.rerun()
+                        except (ValueError, workflow_manager.WorkflowError) as exc:
+                            st.error(str(exc))
+
+
+def _goals_services_tab(subject: Path) -> None:
+    goal_tab, service_tab = st.tabs(("목표", "서비스 계획"))
+    with goal_tab:
+        st.caption("합의한 목표와 측정 방법을 구조화해 점검·평가 서류의 근거로 남깁니다.")
+        with st.expander("목표 추가", expanded=not workflow_manager.list_goals(subject)):
+            with st.form(f"create_goal_{subject.name}", clear_on_submit=True):
+                title = st.text_input("목표", placeholder="예: 주 5회 이상 규칙적으로 식사하기")
+                measure = st.text_input("확인 방법", placeholder="예: 주간 식사 횟수")
+                base_col, target_col = st.columns(2)
+                with base_col:
+                    baseline = st.text_input("시작 상태", placeholder="예: 주 2~3회")
+                with target_col:
+                    target = st.text_input("목표 상태", placeholder="예: 주 5회")
+                has_review = st.checkbox("점검일 지정", value=True, key=f"goal_review_enabled_{subject.name}")
+                review_date = st.date_input("점검일", value=date.today() + timedelta(days=30), disabled=not has_review)
+                evidence = st.text_area("합의·근거", height=80, placeholder="상담일 또는 원본자료")
+                create_goal = st.form_submit_button("목표 저장", type="primary", use_container_width=True)
+            if create_goal:
+                try:
+                    workflow_manager.create_goal(
+                        subject,
+                        title,
+                        measure=measure,
+                        baseline=baseline,
+                        target=target,
+                        review_date=review_date if has_review else None,
+                        status="계획",
+                        evidence=evidence,
+                    )
+                    st.success("목표를 저장했습니다.")
+                    st.rerun()
+                except (ValueError, workflow_manager.WorkflowError) as exc:
+                    st.error(str(exc))
+        goals = workflow_manager.list_goals(subject)
+        if not goals:
+            st.markdown('<div class="case-empty">등록한 목표가 없습니다.</div>', unsafe_allow_html=True)
+        for goal in goals:
+            label = f"{goal.get('title', '목표')} · {goal.get('status', '계획')}"
+            with st.expander(label):
+                st.markdown(
+                    f"**시작 상태**　{goal.get('baseline') or '확인 필요'}  \n"
+                    f"**목표 상태**　{goal.get('target') or '확인 필요'}  \n"
+                    f"**확인 방법**　{goal.get('measure') or '확인 필요'}  \n"
+                    f"**점검일**　{_date_text(goal.get('review_date'), '미정')}  \n"
+                    f"**근거**　{goal.get('evidence') or '확인 필요'}"
+                )
+                with st.form(f"edit_goal_{goal['id']}"):
+                    edited_title = st.text_input("목표 수정", value=str(goal.get("title", "")), key=f"goal_title_{goal['id']}")
+                    edited_measure = st.text_input("확인 방법 수정", value=str(goal.get("measure", "")), key=f"goal_measure_{goal['id']}")
+                    edited_baseline = st.text_input("시작 상태 수정", value=str(goal.get("baseline", "")), key=f"goal_baseline_{goal['id']}")
+                    edited_target = st.text_input("목표 상태 수정", value=str(goal.get("target", "")), key=f"goal_target_{goal['id']}")
+                    edited_evidence = st.text_area("근거 수정", value=str(goal.get("evidence", "")), key=f"goal_evidence_{goal['id']}")
+                    current_status = str(goal.get("status", "계획"))
+                    status_index = workflow_manager.GOAL_STATUSES.index(current_status) if current_status in workflow_manager.GOAL_STATUSES else 0
+                    edited_status = st.selectbox("진행 상태", workflow_manager.GOAL_STATUSES, index=status_index, key=f"goal_status_{goal['id']}")
+                    save_goal = st.form_submit_button("목표 변경사항 저장", type="primary", use_container_width=True)
+                if save_goal:
+                    try:
+                        workflow_manager.update_goal(
+                            subject,
+                            str(goal["id"]),
+                            title=edited_title,
+                            measure=edited_measure,
+                            baseline=edited_baseline,
+                            target=edited_target,
+                            evidence=edited_evidence,
+                        )
+                        if edited_status != current_status:
+                            workflow_manager.set_goal_status(subject, str(goal["id"]), edited_status)
+                        st.rerun()
+                    except (ValueError, workflow_manager.WorkflowError) as exc:
+                        st.error(str(exc))
+
+    with service_tab:
+        _service_plans_panel(subject)
+
+
+def _open_subject(subject_name: str) -> None:
+    st.session_state["selected_subject"] = subject_name
+    st.session_state["main_nav"] = "대상자 기록"
+
+
+def _dashboard_page() -> None:
+    st.markdown(
+        '<div class="case-masthead"><div class="eyebrow">TODAY DESK</div>'
+        '<h1>오늘의 사례관리</h1><p>오늘 만나야 할 사람과 끝내야 할 일을 먼저 확인합니다.</p></div>',
+        unsafe_allow_html=True,
+    )
+    try:
+        snapshot = workflow_manager.build_dashboard(context_manager.SUBJECT_ROOT, today=date.today(), stale_days=30)
+    except (ValueError, workflow_manager.WorkflowError) as exc:
+        st.error(str(exc))
+        return
+    counts = snapshot.get("counts", {})
+    metric_cols = st.columns(4)
+    metric_cols[0].metric("진행 사례", counts.get("active_subjects", 0))
+    metric_cols[1].metric("오늘 일정", counts.get("today", 0))
+    metric_cols[2].metric("기한 초과", counts.get("overdue", 0))
+    metric_cols[3].metric("30일 이상 미기록", counts.get("stale", 0))
+
+    today_col, overdue_col = st.columns(2, gap="large")
+    with today_col:
+        st.subheader("오늘")
+        today_items = snapshot.get("today", [])
+        if not today_items:
+            st.markdown('<div class="case-empty">오늘 예정된 상담이나 행동이 없습니다.</div>', unsafe_allow_html=True)
+        for index, item in enumerate(today_items):
+            with st.container(border=True):
+                if item.get("item_type") == "action":
+                    action = item.get("action", {})
+                    st.markdown(f"**{item.get('name', '')} · {action.get('title', '다음 행동')}**")
+                    st.caption(f"담당자 {item.get('manager') or '미지정'} · 오늘까지")
+                    if st.button("완료", key=f"dashboard_today_complete_{index}_{action.get('id')}", use_container_width=True):
+                        try:
+                            workflow_manager.complete_action(item["subject_dir"], str(action["id"]))
+                            st.rerun()
+                        except (ValueError, workflow_manager.WorkflowError) as exc:
+                            st.error(str(exc))
+                else:
+                    st.markdown(f"**{item.get('name', '')} · 상담 예정**")
+                    st.caption(f"담당자 {item.get('manager') or '미지정'} · {item.get('scheduled_date', '')}")
+    with overdue_col:
+        st.subheader("기한이 지난 행동")
+        overdue_items = snapshot.get("overdue", [])
+        if not overdue_items:
+            st.markdown('<div class="case-empty">기한이 지난 행동이 없습니다.</div>', unsafe_allow_html=True)
+        for index, item in enumerate(overdue_items[:10]):
+            action = item.get("action", {})
+            with st.container(border=True):
+                st.markdown(f"**{item.get('name', '')} · {action.get('title', '')}**")
+                st.caption(f"기한 {_date_text(action.get('due_date'), '미정')} · 담당자 {action.get('assignee') or item.get('manager') or '미지정'}")
+                if st.button("완료", key=f"dashboard_overdue_complete_{index}_{action.get('id')}", type="primary", use_container_width=True):
+                    try:
+                        workflow_manager.complete_action(item["subject_dir"], str(action["id"]))
+                        st.rerun()
+                    except (ValueError, workflow_manager.WorkflowError) as exc:
+                        st.error(str(exc))
+
+    st.divider()
+    st.subheader("전체 대상자")
+    filter_col, manager_col = st.columns(2)
+    status_options = ("전체",) + workflow_manager.SUBJECT_STATUSES
+    with filter_col:
+        status_filter = st.selectbox("상태", status_options)
+    managers = sorted({str(item.get("manager", "")).strip() for item in snapshot.get("subjects", []) if str(item.get("manager", "")).strip()})
+    with manager_col:
+        manager_filter = st.selectbox("담당자", ("전체", *managers))
+    subjects = [
+        item for item in snapshot.get("subjects", [])
+        if (status_filter == "전체" or item.get("subject_status") == status_filter)
+        and (manager_filter == "전체" or item.get("manager") == manager_filter)
+    ]
+    for index, item in enumerate(subjects):
+        with st.container(border=True):
+            name_col, status_col, contact_col, action_col, open_col = st.columns((2.2, 1, 1.2, 1.1, .8))
+            with name_col:
+                star = "★ " if item.get("important") else ""
+                st.markdown(f"**{star}{item.get('name', '')}**")
+                st.caption(f"{item.get('case_number') or '번호 없음'} · {item.get('manager') or '담당자 미지정'}")
+            with status_col:
+                st.caption("상태")
+                st.markdown(str(item.get("subject_status", "진행")))
+            with contact_col:
+                st.caption("최근 상담")
+                st.markdown(_date_text(item.get("latest_consultation")))
+            with action_col:
+                st.caption("남은 행동")
+                overdue_count = int(item.get("overdue_action_count", 0))
+                pending_count = int(item.get("pending_action_count", 0))
+                st.markdown(f"{pending_count}건" + (f" / **초과 {overdue_count}**" if overdue_count else ""))
+            with open_col:
+                st.button(
+                    "열기",
+                    key=f"dashboard_open_{index}_{item.get('subject_id')}",
+                    on_click=_open_subject,
+                    args=(str(item.get("subject_id", "")),),
+                    use_container_width=True,
+                )
+    if snapshot.get("errors"):
+        with st.expander(f"읽지 못한 사례 {len(snapshot['errors'])}건"):
+            for error in snapshot["errors"]:
+                st.error(f"{error.get('subject_id', '')}: {error.get('message', '')}")
+
+
+def _overview_tab(subject: Path) -> None:
+    timeline_col, action_col = st.columns((1.35, 1), gap="large")
+    with timeline_col:
+        st.subheader("사례 흐름")
+        _render_consultation_timeline(subject, limit=8)
+    with action_col:
+        st.subheader("다음 행동")
+        _render_actions(subject, show_create=True, limit=5)
+    latest_review = context_manager.read_latest_change_review(subject)
+    if latest_review:
+        st.divider()
+        st.subheader("최근 변화 검토")
+        st.caption("AI가 찾은 변화입니다. 담당자가 원문을 확인하기 전에는 확정하지 않습니다.")
+        with st.container(border=True):
+            st.markdown(latest_review)
+    goals = workflow_manager.list_goals(subject)
+    services = workflow_manager.list_service_plans(subject)
+    summary_cols = st.columns(3)
+    summary_cols[0].metric("진행 목표", sum(goal.get("status") in {"계획", "진행 중"} for goal in goals))
+    summary_cols[1].metric("진행 서비스", sum(service.get("status") in {"계획", "진행 중"} for service in services))
+    summary_cols[2].metric("저장 서류", len(document_manager.list_saved_documents(subject)))
+    with st.expander("현재 대상자 맥락 전체 보기"):
+        st.markdown(context_manager.read_context(subject))
+
+
+def _subject_workspace(subject: Path, provider_name: str) -> None:
+    _case_header(subject)
+    pending_mark = " ●" if st.session_state.get(_pending_key(subject)) else ""
+    overview_tab, consultation_tab, materials_tab, goals_tab, document_tab, chat_tab = st.tabs(
+        ("개요", "상담기록", f"자료·맥락{pending_mark}", "목표·서비스", "서류", "질문")
+    )
+    with overview_tab:
+        _overview_tab(subject)
+    with consultation_tab:
+        _consultation_tab(subject, provider_name)
+    with materials_tab:
+        _materials_tab(subject, provider_name)
+    with goals_tab:
+        _goals_services_tab(subject)
+    with document_tab:
+        _document_tab(subject, provider_name)
+    with chat_tab:
+        _chat_tab(subject, provider_name)
+
+def _service_plans_panel(subject: Path) -> None:
+        st.caption("계획과 실제 제공 상태를 나누어 기록합니다.")
+        info = context_manager.load_subject_info(subject)
+        with st.expander("서비스 계획 추가", expanded=not workflow_manager.list_service_plans(subject)):
+            with st.form(f"create_service_{subject.name}", clear_on_submit=True):
+                service_name = st.text_input("서비스명", placeholder="예: 밑반찬 지원")
+                provider_col, manager_col = st.columns(2)
+                with provider_col:
+                    provider = st.text_input("제공기관")
+                with manager_col:
+                    manager = st.text_input("담당자", value=str(info.get("담당자", "")))
+                start_col, end_col, review_col = st.columns(3)
+                with start_col:
+                    start_date = st.date_input("시작일", value=date.today())
+                with end_col:
+                    has_end = st.checkbox("종료일 지정", key=f"service_end_enabled_{subject.name}")
+                    end_date = st.date_input("종료일", value=date.today() + timedelta(days=90), disabled=not has_end)
+                with review_col:
+                    has_service_review = st.checkbox("점검일 지정", value=True, key=f"service_review_enabled_{subject.name}")
+                    next_review = st.date_input("다음 점검일", value=date.today() + timedelta(days=30), disabled=not has_service_review)
+                frequency = st.text_input("제공 빈도", placeholder="예: 주 1회")
+                notes = st.text_area("계획 메모", height=80)
+                create_service = st.form_submit_button("서비스 계획 저장", type="primary", use_container_width=True)
+            if create_service:
+                try:
+                    workflow_manager.create_service_plan(
+                        subject,
+                        service_name,
+                        provider=provider,
+                        start_date=start_date,
+                        end_date=end_date if has_end else None,
+                        frequency=frequency,
+                        manager=manager,
+                        status="계획",
+                        next_review_date=next_review if has_service_review else None,
+                        notes=notes,
+                    )
+                    st.success("서비스 계획을 저장했습니다.")
+                    st.rerun()
+                except (ValueError, workflow_manager.WorkflowError) as exc:
+                    st.error(str(exc))
+        services = workflow_manager.list_service_plans(subject)
+        if not services:
+            st.markdown('<div class="case-empty">등록한 서비스 계획이 없습니다.</div>', unsafe_allow_html=True)
+        for service in services:
+            label = f"{service.get('service_name', '서비스')} · {service.get('status', '계획')}"
+            with st.expander(label):
+                st.markdown(
+                    f"**제공기관**　{service.get('provider') or '확인 필요'}  \n"
+                    f"**기간**　{_date_text(service.get('start_date'), '미정')} ~ {_date_text(service.get('end_date'), '미정')}  \n"
+                    f"**제공 빈도**　{service.get('frequency') or '확인 필요'}  \n"
+                    f"**다음 점검일**　{_date_text(service.get('next_review_date'), '미정')}  \n"
+                    f"**대상자 반응**　{service.get('response') or '아직 기록 없음'}"
+                )
+                with st.form(f"edit_service_{service['id']}"):
+                    response = st.text_area("대상자 반응", value=str(service.get("response", "")), key=f"service_response_{service['id']}")
+                    notes_value = st.text_area("메모", value=str(service.get("notes", "")), key=f"service_notes_{service['id']}")
+                    current_status = str(service.get("status", "계획"))
+                    status_index = workflow_manager.SERVICE_STATUSES.index(current_status) if current_status in workflow_manager.SERVICE_STATUSES else 0
+                    status = st.selectbox("제공 상태", workflow_manager.SERVICE_STATUSES, index=status_index, key=f"service_status_{service['id']}")
+                    save_service = st.form_submit_button("서비스 변경사항 저장", type="primary", use_container_width=True)
+                if save_service:
+                    try:
+                        workflow_manager.update_service_plan(
+                            subject,
+                            str(service["id"]),
+                            response=response,
+                            notes=notes_value,
+                        )
+                        if status != current_status:
+                            workflow_manager.set_service_plan_status(subject, str(service["id"]), status)
+                        st.rerun()
+                    except (ValueError, workflow_manager.WorkflowError) as exc:
+                        st.error(str(exc))
 
 
 def _pending_key(subject: Path) -> str:
@@ -233,13 +979,20 @@ def _render_pending_proposal(subject: Path) -> None:
     proposal = st.session_state.get(_pending_key(subject))
     if not proposal:
         return
-    st.markdown("### 반영 대기 중인 맥락 제안")
-    st.warning("아직 현재 맥락에 저장되지 않았습니다. 아래 내용을 직접 고친 뒤 반영하거나 미반영할 수 있습니다.")
+    st.markdown("### 검토 대기 중인 대상자 맥락")
+    st.warning("아직 현재 기록에 반영되지 않았습니다. 원문과 대조하고 필요한 문장을 고친 뒤 업데이트하세요.")
     st.caption(
         f"출처 · {proposal.get('출처', '출처 미상')}  |  형식 · {proposal.get('맥락형식', '')}  |  "
         f"모델 · {proposal.get('제공자', '')}/{proposal.get('모델', '')}"
     )
-    edit_tab, preview_tab, comparison_tab = st.tabs(("직접 수정", "제안 미리보기", "변경 전과 비교"))
+    current_edit = st.session_state.get(_editor_key(subject), proposal["제안맥락"])
+    added, removed, needs_check, conflicts = _diff_summary(proposal.get("기존맥락", ""), current_edit)
+    summary_cols = st.columns(4)
+    summary_cols[0].metric("추가된 줄", added)
+    summary_cols[1].metric("제외된 줄", removed)
+    summary_cols[2].metric("확인 필요", needs_check)
+    summary_cols[3].metric("정보 상충", conflicts)
+    edit_tab, preview_tab, comparison_tab = st.tabs(("검토하고 수정", "문서처럼 보기", "달라진 내용"))
     with edit_tab:
         edited = st.text_area(
             "반영할 맥락 Markdown",
@@ -250,24 +1003,19 @@ def _render_pending_proposal(subject: Path) -> None:
     with preview_tab:
         st.markdown(st.session_state.get(_editor_key(subject), proposal["제안맥락"]))
     with comparison_tab:
-        before, after = st.columns(2, gap="large")
-        with before:
-            st.markdown("**변경 전**")
-            st.markdown(proposal.get("기존맥락", ""))
-        with after:
-            st.markdown("**현재 편집본**")
-            st.markdown(st.session_state.get(_editor_key(subject), proposal["제안맥락"]))
+        st.caption("초록색은 추가된 내용, 적갈색은 제외된 내용입니다.")
+        _render_line_diff(proposal.get("기존맥락", ""), current_edit)
     if proposal.get("변화검토"):
         with st.expander("상충·목표 변화·위험·진전 검토 초안"):
             st.markdown(proposal["변화검토"])
     rejection_reason = st.text_input(
-        "미반영 사유 (선택)",
+        "제외 사유 (선택)",
         key=f"proposal_rejection_reason_{subject.name}",
         placeholder="예: 원문 확인 후 다시 제안받을 예정",
     )
     apply_col, reject_col = st.columns(2)
     with apply_col:
-        if st.button("수정 내용 반영", type="primary", use_container_width=True):
+        if st.button("검토한 내용으로 맥락 업데이트", type="primary", use_container_width=True):
             try:
                 context_manager.apply_context_proposal(subject, proposal, edited)
                 _discard_pending_state(subject)
@@ -276,7 +1024,7 @@ def _render_pending_proposal(subject: Path) -> None:
             except (ValueError, context_manager.ContextError) as exc:
                 st.error(str(exc))
     with reject_col:
-        if st.button("이번 제안 미반영", use_container_width=True):
+        if st.button("제안 제외", use_container_width=True):
             try:
                 context_manager.reject_context_proposal(subject, proposal, rejection_reason)
                 _discard_pending_state(subject)
@@ -288,8 +1036,8 @@ def _render_pending_proposal(subject: Path) -> None:
 
 def _materials_tab(subject: Path, provider_name: str) -> None:
     st.markdown(
-        '<div class="case-slip"><strong>처리 순서</strong> · 원본 보관 → 로컬 텍스트 추출 → '
-        '직접 식별자 토큰화 → AI 맥락 제안 → 담당자 검토·반영</div>',
+        '<div class="case-slip"><strong>1 자료 선택</strong>　→　<strong>2 전송 범위 확인</strong>　→　'
+        '<strong>3 분석</strong>　→　<strong>4 검토·업데이트</strong></div>',
         unsafe_allow_html=True,
     )
     context_style = st.radio(
@@ -329,14 +1077,14 @@ def _materials_tab(subject: Path, provider_name: str) -> None:
             "기관의 개인정보 처리 기준과 제공자 보존 정책을 먼저 확인하세요."
         )
     consent = st.checkbox(
-        f"외부 전송 범위를 확인했으며 {provider_name} API로 분석하는 데 동의합니다.",
+        f"이름 등 개인정보를 가린 사례 내용을 {provider_name}로 보내 분석하는 데 동의합니다.",
         key=f"material_consent_{subject.name}_{provider_name}",
     )
     has_pending = bool(st.session_state.get(_pending_key(subject)))
     if has_pending:
         st.info("먼저 아래 반영 대기 제안을 수정·반영하거나 미반영해 주세요.")
     can_process = bool(uploads or direct_text.strip()) and consent and not has_pending
-    if st.button("AI 맥락 제안 만들기", type="primary", disabled=not can_process, use_container_width=True):
+    if st.button("자료 분석하고 검토안 만들기", type="primary", disabled=not can_process, use_container_width=True):
         try:
             _prepare_inputs(
                 subject,
@@ -377,11 +1125,29 @@ def _materials_tab(subject: Path, provider_name: str) -> None:
     with right:
         _render_history(subject)
 
+    source_files = context_manager.list_source_files(subject)
+    if source_files:
+        with st.expander(f"보관된 원본자료 {len(source_files)}건"):
+            st.caption("원본은 이 컴퓨터에만 보관됩니다. 내려받은 파일에도 개인정보가 포함될 수 있습니다.")
+            for index, path in enumerate(source_files):
+                name_col, download_col = st.columns((3, 1))
+                with name_col:
+                    st.markdown(f"**{path.name}**")
+                    st.caption(f"{path.stat().st_size / 1024:.1f} KB · {datetime.fromtimestamp(path.stat().st_mtime).astimezone().strftime('%Y-%m-%d %H:%M')}")
+                with download_col:
+                    st.download_button(
+                        "원본 내려받기",
+                        data=path.read_bytes(),
+                        file_name=path.name,
+                        key=f"source_download_{subject.name}_{index}",
+                        use_container_width=True,
+                    )
+
 
 def _chat_tab(subject: Path, provider_name: str) -> None:
     st.caption("답변은 현재 맥락만 근거로 합니다. 최종 개입 판단은 담당자가 원문과 대조해 결정하세요.")
     consent = st.checkbox(
-        f"비식별화한 누적 맥락과 질문을 {provider_name} API로 전송하는 데 동의합니다.",
+        f"이름 등 개인정보를 가린 대상자 맥락과 질문을 {provider_name}로 보내는 데 동의합니다.",
         key=f"chat_consent_{subject.name}_{provider_name}",
     )
     history_key = f"chat_{subject.name}_{provider_name}"
@@ -389,7 +1155,7 @@ def _chat_tab(subject: Path, provider_name: str) -> None:
     for message in messages:
         with st.chat_message(message["role"]):
             st.markdown(message["content"])
-    prompt = st.chat_input("현재 욕구, 개입 이력, 다음 개입방향을 질문하세요", disabled=not consent)
+    prompt = st.chat_input("현재 욕구, 개입 이력, 다음 행동을 질문하세요", disabled=not consent)
     if prompt:
         messages.append({"role": "user", "content": prompt})
         with st.chat_message("user"):
@@ -422,13 +1188,13 @@ def _render_pending_document(subject: Path) -> None:
     proposal = st.session_state.get(_document_pending_key(subject))
     if not proposal:
         return
-    st.subheader("저장 대기 중인 서류 초안")
-    st.warning("아직 대상자 작성서류 폴더에 저장되지 않았습니다. 내용을 검토하고 필요한 부분을 직접 수정하세요.")
+    st.subheader("검토 대기 중인 서류")
+    st.warning("아직 저장되지 않았습니다. 원문과 대조하고 [확인 필요] 항목을 점검하세요.")
     st.caption(
         f"{proposal.get('서류제목', '')} · {proposal.get('제공자', '')}/{proposal.get('모델', '')} · "
         f"제안 {proposal.get('제안시각', '')}"
     )
-    edit_tab, preview_tab = st.tabs(("직접 수정", "서류 미리보기"))
+    edit_tab, preview_tab = st.tabs(("검토하고 수정", "문서처럼 보기"))
     with edit_tab:
         edited = st.text_area(
             "저장할 서류 Markdown",
@@ -461,7 +1227,7 @@ def _render_pending_document(subject: Path) -> None:
             except (ValueError, document_manager.DocumentError) as exc:
                 st.error(str(exc))
     with reject_col:
-        if st.button("이번 초안 미저장", use_container_width=True):
+        if st.button("초안 제외", use_container_width=True):
             try:
                 document_manager.reject_document_proposal(subject, proposal, reject_reason)
                 _discard_document_state(subject)
@@ -500,14 +1266,14 @@ def _document_tab(subject: Path, provider_name: str) -> None:
         placeholder="예: 당사자의 강점과 최근 변화가 잘 드러나게 작성",
     )
     consent = st.checkbox(
-        f"비식별화한 승인 맥락과 서류 양식을 {provider_name} API로 전송하는 데 동의합니다.",
+        f"이름 등 개인정보를 가린 승인 맥락과 서류 양식을 {provider_name}로 보내는 데 동의합니다.",
         key=f"document_consent_{subject.name}_{provider_name}",
     )
     has_pending = bool(st.session_state.get(_document_pending_key(subject)))
     if has_pending:
         st.info("먼저 아래 저장 대기 초안을 저장하거나 미저장해 주세요.")
     can_generate = consent and not has_pending and (document_type != "자유서류" or bool(custom_title.strip()))
-    if st.button("AI 서류 초안 만들기", type="primary", disabled=not can_generate, use_container_width=True):
+    if st.button("서류 검토안 만들기", type="primary", disabled=not can_generate, use_container_width=True):
         try:
             provider = llm_client.get_provider(provider_name)
             with st.spinner("승인된 맥락을 양식에 맞춰 작성하는 중입니다…"):
@@ -535,42 +1301,230 @@ def _document_tab(subject: Path, provider_name: str) -> None:
     if not saved_documents:
         st.caption("아직 저장한 서류가 없습니다.")
     for index, path in enumerate(saved_documents):
-        name_col, download_col = st.columns((3, 1))
+        name_col, markdown_col, docx_col = st.columns((3, 1, 1))
         with name_col:
             st.markdown(f"**{path.name}**")
             st.caption(datetime.fromtimestamp(path.stat().st_mtime).astimezone().strftime("%Y-%m-%d %H:%M"))
-        with download_col:
+        with markdown_col:
             st.download_button(
-                "내려받기",
+                "Markdown",
                 data=path.read_bytes(),
                 file_name=path.name,
                 mime="text/markdown",
-                key=f"saved_document_download_{subject.name}_{index}",
+                key=f"saved_document_md_{subject.name}_{index}",
                 use_container_width=True,
             )
+        with docx_col:
+            try:
+                docx_data = _docx_bytes(str(subject), str(path), path.stat().st_mtime_ns)
+                st.download_button(
+                    "DOCX",
+                    data=docx_data,
+                    file_name=f"{path.stem}.docx",
+                    mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                    key=f"saved_document_docx_{subject.name}_{index}",
+                    use_container_width=True,
+                )
+            except document_manager.DocumentError as exc:
+                st.caption(str(exc))
+
+
+def _all_documents_page() -> None:
+    st.markdown(
+        '<div class="case-masthead"><div class="eyebrow">DOCUMENT CABINET</div>'
+        '<h1>전체 서류함</h1><p>대상자별로 검토해 저장한 문서를 한곳에서 찾습니다.</p></div>',
+        unsafe_allow_html=True,
+    )
+    query = st.text_input("서류 찾기", placeholder="대상자, 사례번호 또는 파일명").strip().casefold()
+    rows: list[tuple[Path, Path, dict[str, Any]]] = []
+    for subject in context_manager.list_subjects():
+        info = context_manager.load_subject_info(subject)
+        for document in document_manager.list_saved_documents(subject):
+            haystack = " ".join(
+                (subject.name, str(info.get("대상자이름", "")), str(info.get("사례관리번호", "")), document.name)
+            ).casefold()
+            if not query or query in haystack:
+                rows.append((subject, document, info))
+    rows.sort(key=lambda row: row[1].stat().st_mtime, reverse=True)
+    if not rows:
+        st.markdown('<div class="case-empty">조건에 맞는 저장 서류가 없습니다.</div>', unsafe_allow_html=True)
+        return
+    st.caption(f"저장 서류 {len(rows)}건")
+    for index, (subject, path, info) in enumerate(rows):
+        with st.container(border=True):
+            name_col, md_col, docx_col = st.columns((3, 1, 1))
+            with name_col:
+                st.markdown(f"**{path.name}**")
+                st.caption(
+                    f"{info.get('대상자이름', subject.name)} · {info.get('사례관리번호', '번호 없음')} · "
+                    f"{datetime.fromtimestamp(path.stat().st_mtime).astimezone().strftime('%Y-%m-%d %H:%M')}"
+                )
+            with md_col:
+                st.download_button(
+                    "Markdown",
+                    data=path.read_bytes(),
+                    file_name=path.name,
+                    key=f"all_doc_md_{index}_{subject.name}",
+                    use_container_width=True,
+                )
+            with docx_col:
+                try:
+                    st.download_button(
+                        "DOCX",
+                        data=_docx_bytes(str(subject), str(path), path.stat().st_mtime_ns),
+                        file_name=f"{path.stem}.docx",
+                        mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                        key=f"all_doc_docx_{index}_{subject.name}",
+                        use_container_width=True,
+                    )
+                except document_manager.DocumentError as exc:
+                    st.caption(str(exc))
+
+
+def _backup_settings_page(subject: Path | None) -> None:
+    st.markdown(
+        '<div class="case-masthead"><div class="eyebrow">LOCAL SAFETY</div>'
+        '<h1>백업·설정</h1><p>실제 사례자료는 GitHub가 아닌 암호화 백업으로 이동합니다.</p></div>',
+        unsafe_allow_html=True,
+    )
+    st.warning(
+        "백업 파일에는 개인정보가 포함됩니다. 충분히 긴 암호를 사용하고 기관에서 승인한 저장매체로만 이동하세요. "
+        "백업 암호는 파일과 같은 곳에 보관하지 마세요."
+    )
+    export_tab, import_tab, case_tab = st.tabs(("암호화 내보내기", "암호화 가져오기", "대상자 설정"))
+    with export_tab:
+        if subject is None:
+            st.info("내보낼 대상자를 먼저 만드세요.")
+        else:
+            info = context_manager.load_subject_info(subject)
+            st.markdown(f"**내보낼 대상자** · {info.get('대상자이름', subject.name)} / {info.get('사례관리번호', '')}")
+            with st.form(f"backup_export_{subject.name}"):
+                password = st.text_input("백업 암호", type="password", help="12자 이상의 문장형 암호를 권장합니다.")
+                password_again = st.text_input("백업 암호 확인", type="password")
+                export_requested = st.form_submit_button("암호화 백업 만들기", type="primary", use_container_width=True)
+            if export_requested:
+                if password != password_again:
+                    st.error("두 암호가 일치하지 않습니다.")
+                elif len(password) < 12:
+                    st.error("백업 암호는 12자 이상으로 입력하세요.")
+                else:
+                    try:
+                        with st.spinner("대상자 자료를 암호화하는 중입니다…"):
+                            payload, metadata = backup_manager.export_subject_bytes(subject, password)
+                        st.session_state[f"backup_payload_{subject.name}"] = payload
+                        st.session_state[f"backup_meta_{subject.name}"] = metadata
+                        st.success(f"{metadata.get('file_count', 0)}개 파일을 암호화했습니다.")
+                    except backup_manager.BackupError as exc:
+                        st.error(str(exc))
+            payload = st.session_state.get(f"backup_payload_{subject.name}")
+            metadata = st.session_state.get(f"backup_meta_{subject.name}", {})
+            if payload:
+                st.download_button(
+                    "암호화 백업 내려받기 (.cmbak)",
+                    data=payload,
+                    file_name=f"{subject.name}_{date.today().isoformat()}.cmbak",
+                    mime="application/octet-stream",
+                    use_container_width=True,
+                    key=f"backup_download_{subject.name}",
+                )
+                st.caption(
+                    f"파일 {metadata.get('file_count', 0)}개 · 원본 크기 {metadata.get('total_bytes', 0) / 1024:.1f} KB"
+                )
+    with import_tab:
+        uploaded = st.file_uploader("암호화 백업 파일", type=("cmbak",), key="backup_import_file")
+        import_password = st.text_input("백업 암호", type="password", key="backup_import_password")
+        conflict_label = st.radio(
+            "같은 대상자 폴더가 있을 때",
+            ("가져오지 않고 중단", "새 번호와 이름으로 가져오기"),
+            horizontal=True,
+        )
+        if st.button("백업 확인하고 가져오기", type="primary", disabled=uploaded is None or not import_password, use_container_width=True):
+            try:
+                with st.spinner("암호와 파일 무결성을 확인하는 중입니다…"):
+                    result = backup_manager.import_subject(
+                        uploaded.getvalue(),
+                        context_manager.SUBJECT_ROOT,
+                        import_password,
+                        on_conflict="error" if conflict_label.startswith("가져오지") else "rename",
+                    )
+                st.success(f"{result.get('subject_name', '대상자')} 자료를 안전하게 가져왔습니다.")
+                st.session_state["selected_subject"] = Path(str(result.get("destination_path", ""))).name
+                st.rerun()
+            except backup_manager.BackupAuthenticationError:
+                st.error("암호가 맞지 않거나 백업 파일이 변경되었습니다.")
+            except backup_manager.BackupError as exc:
+                st.error(str(exc))
+    with case_tab:
+        if subject is None:
+            st.info("설정할 대상자가 없습니다.")
+            return
+        info = context_manager.load_subject_info(subject)
+        current_status = str(info.get("사례상태") or "진행")
+        status_index = CASE_STATUSES.index(current_status) if current_status in CASE_STATUSES else 0
+        with st.form(f"case_settings_{subject.name}"):
+            name_col, number_col = st.columns(2)
+            with name_col:
+                display_name = st.text_input("대상자 이름", value=str(info.get("대상자이름", "")))
+            with number_col:
+                case_number = st.text_input("사례번호", value=str(info.get("사례관리번호", "")))
+            manager = st.text_input("담당자", value=str(info.get("담당자", "")))
+            status = st.selectbox("사례 상태", CASE_STATUSES, index=status_index)
+            important = st.checkbox("중요 사례로 표시", value=bool(info.get("중요표시", False)))
+            save_settings = st.form_submit_button("대상자 설정 저장", type="primary", use_container_width=True)
+        if save_settings:
+            try:
+                workflow_manager.update_subject_info(
+                    subject,
+                    name=display_name,
+                    case_number=case_number,
+                    manager=manager,
+                    status=status,
+                    important=important,
+                )
+                st.success("대상자 설정을 저장했습니다.")
+                st.rerun()
+            except (ValueError, workflow_manager.WorkflowError, context_manager.ContextError) as exc:
+                st.error(str(exc))
+        with st.expander("사례 보관"):
+            st.caption("삭제하지 않고 보관 상태로 전환합니다. 기록과 원본은 그대로 유지됩니다.")
+            reason = st.text_input("보관 사유", key=f"archive_reason_{subject.name}")
+            confirm_archive = st.checkbox("이 사례를 보관 상태로 전환합니다.", key=f"archive_confirm_{subject.name}")
+            if st.button("사례 보관", disabled=not confirm_archive, key=f"archive_subject_{subject.name}"):
+                try:
+                    workflow_manager.archive_subject(subject, reason=reason)
+                    st.success("사례를 보관 상태로 전환했습니다.")
+                    st.rerun()
+                except (ValueError, workflow_manager.WorkflowError) as exc:
+                    st.error(str(exc))
 
 
 def main() -> None:
     st.set_page_config(page_title=APP_TITLE, page_icon="🗂️", layout="wide", initial_sidebar_state="expanded")
     _apply_style()
-    st.markdown(
-        '<div class="case-masthead"><div class="eyebrow">LOCAL CASE CONTEXT</div>'
-        '<h1>사례 맥락 기록실</h1><p>흩어진 기록을 한 사람의 시간과 욕구, 개입 방향으로 이어 봅니다.</p></div>',
-        unsafe_allow_html=True,
-    )
+    page = _sidebar_navigation()
     subject, provider_name = _select_subject()
-    if subject is None:
-        st.info("왼쪽 ‘새 대상자 만들기’를 열어 첫 대상자를 등록하세요.")
+    if page == "오늘의 업무":
+        _dashboard_page()
         return
-    info = context_manager.load_subject_info(subject)
-    st.caption(f"현재 대상자 · {info.get('대상자이름', subject.name)} / 사례번호 {info.get('사례관리번호', '확인 필요')}")
-    material_tab, document_tab, chat_tab = st.tabs(("자료 추가 & 맥락", "서류 작성", "질의응답"))
-    with material_tab:
-        _materials_tab(subject, provider_name)
-    with document_tab:
-        _document_tab(subject, provider_name)
-    with chat_tab:
-        _chat_tab(subject, provider_name)
+    if page == "전체 서류":
+        _all_documents_page()
+        return
+    if page == "백업·설정":
+        _backup_settings_page(subject)
+        return
+    if subject is None:
+        st.markdown(
+            '<div class="case-masthead"><div class="eyebrow">CASE WORKSPACE</div>'
+            '<h1>대상자 기록</h1><p>왼쪽 ‘새 대상자 만들기’에서 첫 사례를 등록하세요.</p></div>',
+            unsafe_allow_html=True,
+        )
+        st.info("대상자를 등록하면 상담기록, 맥락, 목표, 서비스와 서류를 한곳에서 관리할 수 있습니다.")
+        return
+    try:
+        _subject_workspace(subject, provider_name)
+    except (ValueError, context_manager.ContextError, workflow_manager.WorkflowError) as exc:
+        st.error(f"대상자 기록을 열 수 없습니다. {exc}")
+        st.caption("원본 폴더를 직접 수정하지 말고 암호화 백업 또는 변경 이력을 확인하세요.")
 
 
 if __name__ == "__main__":
