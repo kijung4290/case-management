@@ -1,8 +1,10 @@
-"""Gemini와 OpenAI를 같은 방식으로 호출하는 얇은 어댑터."""
+"""로컬 Ollama와 선택형 외부 AI를 같은 인터페이스로 호출한다."""
 
 from __future__ import annotations
 
 import base64
+import http.client
+import json
 import logging
 import mimetypes
 import os
@@ -14,6 +16,7 @@ from dotenv import dotenv_values, load_dotenv
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
+LOCAL_MODELS = {"ollama": "qwen2.5:1.5b", "ollama-4b": "qwen3:4b"}
 SYSTEM_INSTRUCTION = (
     "당신은 한국 사회복지 사례관리자를 보조합니다. 제공된 자료에 명시된 사실만 사용하고 "
     "추측하거나 누락된 사실을 만들어내지 마세요. 알 수 없는 내용은 '[확인 필요]'로 표시하세요. "
@@ -33,11 +36,21 @@ class Provider:
     model: str
 
 
+def resolve_env_path() -> Path:
+    configured = os.getenv("CASE_MANAGEMENT_DATA_DIR", "").strip()
+    if configured:
+        return Path(configured).expanduser().resolve() / ".env"
+    return PROJECT_ROOT / ".env"
+
+
 def get_provider(name: str) -> Provider:
-    """환경변수의 키를 사용해 제공자 클라이언트를 만든다."""
-    load_dotenv(PROJECT_ROOT / ".env")
-    file_env = dotenv_values(PROJECT_ROOT / ".env")
+    """로컬 모델에는 외부 서비스 설정이나 키를 읽지 않는다."""
     normalized = name.strip().lower()
+    if normalized in LOCAL_MODELS:
+        return Provider("ollama", None, LOCAL_MODELS[normalized])
+    env_path = resolve_env_path()
+    load_dotenv(env_path)
+    file_env = dotenv_values(env_path) if env_path.is_file() else {}
     if normalized == "openai":
         api_key = str(file_env.get("OPENAI_API_KEY") or os.getenv("OPENAI_API_KEY", "")).strip()
         if not api_key:
@@ -72,7 +85,46 @@ def get_provider(name: str) -> Provider:
             sdk_logger.removeFilter(key_filter)
         model = str(file_env.get("GEMINI_MODEL") or os.getenv("GEMINI_MODEL", "gemini-2.5-flash"))
         return Provider("gemini", client, model)
-    raise ValueError("LLM 제공자는 'gemini' 또는 'openai'여야 합니다.")
+    raise ValueError("지원하지 않는 AI 설정입니다.")
+
+
+def local_text(provider: Provider, text: str, instructions: str, *, schema: dict | None = None) -> str:
+    """프록시와 리디렉션을 거치지 않고 이 PC의 설치된 모델만 사용한다."""
+    if provider.name != "ollama" or provider.model not in LOCAL_MODELS.values():
+        raise LLMError("로컬 모델을 선택해 주세요.")
+    system = SYSTEM_INSTRUCTION + "\n" + instructions
+    length = len(system) + len(text)
+    if length > 10_000:
+        raise LLMError("로컬 모델 입력이 깁니다. 자료를 나누거나 분석할 구간을 줄여 주세요.")
+    context_size = 8192 if length < 4200 else 16384
+    payload = {
+        "model": provider.model,
+        "messages": [{"role": "system", "content": system}, {"role": "user", "content": text}],
+        "stream": False,
+        "think": False,
+        "options": {"temperature": 0, "num_ctx": context_size, "num_predict": 250 if schema else 2048},
+    }
+    if schema:
+        payload["format"] = schema
+    connection = http.client.HTTPConnection("127.0.0.1", 11434, timeout=180)
+    try:
+        connection.request("POST", "/api/chat", json.dumps(payload).encode(), {"Content-Type": "application/json"})
+        response = connection.getresponse()
+        if response.status == 404:
+            raise LLMError(f"설치된 모델을 확인하세요. 필요한 모델은 {provider.model}입니다.")
+        if response.status != 200:
+            raise LLMError("로컬 AI가 요청을 처리하지 못했습니다. Ollama 상태를 확인하세요.")
+        result = json.loads(response.read())
+        content = result["message"]["content"].strip()
+        if result.get("done_reason") == "length" or result.get("prompt_eval_count", 0) >= context_size - 16:
+            raise LLMError("분석이 도중에 잘렸습니다. 입력을 줄여 다시 시도하세요.")
+        if not content or not result.get("done"):
+            raise LLMError("로컬 AI가 완성된 답을 반환하지 않았습니다.")
+        return content
+    except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError, AttributeError) as exc:
+        raise LLMError("이 PC의 Ollama 응답을 확인할 수 없습니다. 실행 상태와 모델을 확인하세요.") from exc
+    finally:
+        connection.close()
 
 
 def provider_name(provider: Provider | Any) -> str:
@@ -93,6 +145,8 @@ def _response_text(response: Any) -> str:
 def _call_text(provider: Provider, text: str, instructions: str) -> str:
     if not text.strip():
         raise ValueError("분석할 텍스트가 비어 있습니다.")
+    if provider.name == "ollama":
+        return local_text(provider, text, instructions)
     try:
         if provider.name == "openai":
             response = provider.client.responses.create(
@@ -136,6 +190,8 @@ def analyze_image(
     """이미지 한 장을 분석한다. 이미지 자체는 토큰화할 수 없으므로 원본 바이트가 전송된다."""
     if not image_bytes:
         raise ValueError("분석할 이미지가 비어 있습니다.")
+    if provider.name == "ollama":
+        raise LLMError("로컬 모드에서는 이미지와 스캔 PDF를 읽을 수 없습니다. 텍스트를 직접 입력해 주세요.")
     if not mime_type.startswith("image/"):
         guessed = mimetypes.guess_type("file." + mime_type.rsplit("/", 1)[-1])[0]
         mime_type = guessed or "image/png"

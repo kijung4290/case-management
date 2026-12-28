@@ -1,0 +1,95 @@
+{
+  "name": "case-management",
+  "productName": "사례 맥락 기록실",
+  "version": "1.0.0",
+  "private": true,
+  "description": "상담일지·초기상담지·평가서를 누적 맥락으로 정리하고 서류 초안을 작성하는 로컬 사례관리 앱",
+  "author": "kijung4290",
+  "repository": "https://github.com/kijung4290/case-management.git",
+  "main": "desktop/main.cjs",
+  "scripts": {
+    "start": "electron .",
+    "check": "node --check desktop/main.cjs && node --check desktop/server.cjs && node --check desktop/updates.cjs && node --check scripts/version.cjs && node --check scripts/run_python.cjs",
+    "test:desktop": "node --test tests/desktop/*.test.cjs",
+    "build:icon": "node scripts/run_python.cjs scripts/generate_icon.py",
+    "build:runtime": "node scripts/run_python.cjs scripts/build_runtime.py",
+    "build:win": "electron-builder --win nsis --x64 --publish never",
+    "dist": "npm run build:icon && npm run build:runtime && npm run build:win",
+    "smoke": "node tests/desktop/smoke.cjs"
+  },
+  "dependencies": {
+    "electron-updater": "6.8.11"
+  },
+  "devDependencies": {
+    "electron": "45.8.2",
+    "electron-builder": "26.18.0"
+  },
+  "build": {
+    "appId": "com.kijung4290.casemanagement",
+    "productName": "사례 맥락 기록실",
+    "directories": {
+      "output": "dist"
+    },
+    "files": [
+      "desktop/**/*"
+    ],
+    "extraResources": [
+      {
+        "from": "app.py",
+        "to": "app/app.py"
+      },
+      {
+        "from": ".env.example",
+        "to": "app/.env.example"
+      },
+      {
+        "from": "scripts",
+        "to": "app/scripts",
+        "filter": [
+          "**/*.py",
+          "!build_runtime.py",
+          "!generate_icon.py"
+        ]
+      },
+      {
+        "from": "templates",
+        "to": "app/templates",
+        "filter": [
+          "**/*.md"
+        ]
+      },
+      {
+        "from": "tmp/python-runtime",
+        "to": "python",
+        "filter": [
+          "**/*"
+        ]
+      }
+    ],
+    "asar": true,
+    "compression": "normal",
+    "win": {
+      "icon": "desktop/icon.ico",
+      "signExecutable": false,
+      "target": [
+        "nsis"
+      ]
+    },
+    "nsis": {
+      "artifactName": "CaseManagement-Setup-${version}.exe",
+      "oneClick": true,
+      "perMachine": false,
+      "deleteAppDataOnUninstall": false,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "사례 맥락 기록실",
+      "differentialPackage": true
+    },
+    "publish": {
+      "provider": "github",
+      "owner": "kijung4290",
+      "repo": "case-management",
+      "releaseType": "release"
+    }
+  }
+}

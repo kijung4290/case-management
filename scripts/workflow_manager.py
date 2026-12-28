@@ -436,7 +436,36 @@ def list_consultations(
     records = _read_jsonl(_managed_path(folder, CONSULTATION_FILE), "상담기록")
     if newest_first:
         records.reverse()
+        # 원본 순서는 유지하되 최신 조회는 뒤늦게 입력한 과거 상담도 일시순으로 정렬한다.
+        try:
+            records.sort(
+                key=lambda r: datetime.fromisoformat(r["상담일시"]).timestamp(), reverse=True
+            )
+        except (TypeError, ValueError, KeyError, OSError, OverflowError) as exc:
+            raise WorkflowError("저장된 상담일시를 확인해 주세요.") from exc
     return records[:limit] if limit is not None else records
+
+
+def save_consultation_and_action(subject_dir: str | Path, record: Mapping[str, Any]) -> dict[str, Any]:
+    """같은 기록을 재시도하면 이미 저장한 행은 그대로 두고 누락된 행동만 연결한다."""
+    folder = _validate_subject_dir(subject_dir)
+    clean = _normalize_consultation(record)
+    title = _clean_text(clean["다음행동"], "다음 행동", max_length=500)
+    if not any(clean[k] for k in ("당사자발언", "확인사실", "담당자관찰", "제공서비스", "합의내용", "다음행동")):
+        raise ValueError("상담 내용이나 다음 행동을 한 가지 이상 입력해 주세요.")
+    with _lock_for(_managed_path(folder, CONSULTATION_FILE)):
+        actions = list_actions(folder) if title else []
+        existing = next((item for item in list_consultations(folder)
+                         if all(item.get(k) == v for k, v in clean.items())), None)
+        if existing and (not title or any(a.get("source_consultation_id") == existing["id"] for a in actions)):
+            raise ValueError("같은 상담기록이 이미 저장되어 있습니다. 상담 흐름에서 확인하세요.")
+        saved = existing or add_consultation(folder, clean)
+        if title:
+            try:
+                create_action(folder, title, clean["기한"], source_consultation_id=saved["id"])
+            except (ValueError, WorkflowError) as exc:
+                raise WorkflowError("상담은 저장됐지만 행동 등록에 실패했습니다. 내용을 바꾸지 않고 다시 저장하면 행동만 등록합니다.") from exc
+        return saved
 
 
 def _new_event(entity_id: str, event_type: str, data: Mapping[str, Any]) -> dict[str, Any]:
@@ -915,7 +944,7 @@ def build_dashboard(
                 "subject_status": subject_status,
                 "important": bool(info.get("중요표시", False)),
             }
-            consultations = list_consultations(folder)
+            consultations = list_consultations(folder, newest_first=True)
             actions = list_actions(folder)
             consultation_dates = [
                 parsed for item in consultations
@@ -945,7 +974,7 @@ def build_dashboard(
 
                 latest_next_date: date | None = None
                 if consultations:
-                    latest_next_date = _as_date(consultations[-1].get("다음상담일"))
+                    latest_next_date = _as_date(consultations[0].get("다음상담일"))
                 if latest_next_date == today_value:
                     today_items.append(
                         {**base, "item_type": "consultation", "scheduled_date": latest_next_date.isoformat()}

@@ -1,0 +1,108 @@
+name: 사례 맥락 기록실 Windows 자동 배포
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - '**/*.md'
+      - '.gitignore'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: case-management-windows-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: github.ref == 'refs/heads/main' && github.repository == 'kijung4290/case-management'
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      PYTHONUTF8: '1'
+      CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+          cache: pip
+
+      - name: 빌드 버전 계산
+        id: app
+        run: node scripts/version.cjs
+
+      - name: 의존성 설치 및 버전 적용
+        run: |
+          npm ci --no-audit --no-fund
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          npm version ${{ steps.app.outputs.version }} --no-git-tag-version --allow-same-version
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -m pip install --upgrade pip
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -m pip install -r requirements.txt pillow
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+      - name: Python 단위 테스트
+        run: python -m pytest -q
+
+      - name: 데스크톱 스크립트 및 자동 업데이트 테스트
+        run: |
+          npm run check
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          npm run test:desktop
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+      - name: Windows x64 설치 파일 및 자동 업데이트 메타데이터 빌드
+        run: npm run dist
+
+      - name: 패키지된 실행 파일 스모크 테스트
+        run: npm run smoke
+
+      - name: GitHub 릴리스 게시
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.app.outputs.version }}
+        run: |
+          $tag = "v$env:VERSION"
+          $releases = gh release list --limit 100 --json tagName,isDraft | ConvertFrom-Json
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $existing = $releases | Where-Object tagName -eq $tag
+          if ($existing -and !$existing.isDraft) {
+            Write-Output "이미 공개된 버전입니다: $tag"
+            exit 0
+          }
+          $installer = "dist/CaseManagement-Setup-$env:VERSION.exe"
+          $files = @($installer, "$installer.blockmap", "dist/latest.yml")
+          foreach ($f in $files) {
+            if (-not (Test-Path $f)) { throw "필수 릴리스 파일이 없습니다: $f" }
+          }
+          $notes = @(
+            "Windows 64비트용 설치 파일입니다.",
+            "",
+            "- 처음 설치: ``CaseManagement-Setup-$env:VERSION.exe``를 내려받아 더블클릭하면 Python을 따로 설치하지 않아도 바로 설치됩니다.",
+            "- 자동 업데이트: 설치 후 새 버전이 공개되면 앱이 자동으로 내려받아 재시작하거나 종료할 때 적용합니다.",
+            "- 자료 보호: 대상자 기록은 ``%LOCALAPPDATA%\CaseManagement\대상자``에 보관되며 업데이트해도 유지됩니다."
+          ) -join "`n"
+          if (!$existing) {
+            gh release create $tag --target $env:GITHUB_SHA --draft --title "사례 맥락 기록실 $tag" --notes $notes
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          } else {
+            $commit = gh release view $tag --json targetCommitish --jq .targetCommitish
+            if ($commit -ne $env:GITHUB_SHA) { throw "다른 커밋의 초안 릴리스가 이미 있습니다." }
+          }
+          gh release upload $tag @files --clobber
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          gh release edit $tag --draft=false --latest
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }

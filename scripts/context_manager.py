@@ -16,7 +16,17 @@ from .pii import Redactor
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-SUBJECT_ROOT = PROJECT_ROOT / "대상자"
+
+
+def resolve_data_root() -> Path:
+    configured = os.getenv("CASE_MANAGEMENT_DATA_DIR", "").strip()
+    if configured:
+        return Path(configured).expanduser().resolve()
+    return PROJECT_ROOT
+
+
+DATA_ROOT = resolve_data_root()
+SUBJECT_ROOT = DATA_ROOT / "대상자"
 INFO_FILE = "대상자정보.json"
 CONTEXT_FILE = "맥락.md"
 HISTORY_FILE = "이력.jsonl"
@@ -305,6 +315,86 @@ def _validate_generated_context(context_md: str, context_style: str) -> str:
     return value.rstrip() + "\n"
 
 
+def _local_context(provider: llm_client.Provider, previous: str, new_text: str,
+                   source: str, style: str, compare: bool) -> tuple[str, str]:
+    """원문 번호만 모델에 맡겨 장문의 생성 오류와 근거 없는 인용을 피한다."""
+    def candidates(text: str) -> list[str]:
+        heading = ""
+        result = []
+        for raw in text.splitlines():
+            line = raw.strip()
+            if line.startswith(("- 상담일시:", "- 방식:", "- 장소:", "- 참석자:")):
+                continue
+            if line.startswith("#"):
+                heading = line.lstrip("# ").strip()
+                continue
+            if line in {"", "없음", "미정", "[확인 필요]", "- [확인 필요]"}:
+                continue
+            if re.fullmatch(r"- .+?: (?:미정|없음|\[확인 필요\])", line):
+                continue
+            for part in re.split(r"(?<=[.!?])\s+", line):
+                if part:
+                    result.append(f"{heading} · {part}" if heading else part)
+        return result
+
+    def quote(value: str) -> str:
+        # 미리보기에서 원문이 외부 이미지나 링크로 해석되지 않게 한다.
+        return value.replace("](", "] (").replace("![", "! [").replace("<", "＜").replace(">", "＞")
+
+    old = [] if previous.strip() == EMPTY_CONTEXT.strip() else candidates(previous)
+    new = candidates(new_text)
+    if not new:
+        raise ContextError("근거로 쓸 새 문장이 없습니다. 원문을 확인해 주세요.")
+    if len(new) > 180:
+        raise ContextError("새 자료가 180문장을 넘습니다. 검토할 부분을 나누어 주세요.")
+    old = old[-25:] if compare else []
+    field = {"type": "array", "items": {"type": "integer"}, "maxItems": 5}
+    schema = {"type": "object", "properties": {"recent": field, "prior": field},
+              "required": ["recent", "prior"], "additionalProperties": False}
+    def numbered(rows: list[str]) -> str:
+        return "\n".join(f"{n}. {line}" for n, line in enumerate(rows, 1))
+
+    response = llm_client.local_text(
+        provider, "recent\n" + numbered(new) + "\n\nprior\n" + numbered(old),
+        "recent에서 상담의 요청, 사실, 합의, 다음 행동이 포함된 문장 번호를 1~5개 고르세요. "
+        "prior에서 그와 비교할 수 있는 문장 번호를 최대 3개 고르세요. 없으면 빈 배열로 답하세요. "
+        "각 목록은 1부터 시작합니다. 번호만 JSON으로 반환하세요.", schema=schema,
+    )
+    try:
+        picks = json.loads(response)
+        if not isinstance(picks, dict) or not all(isinstance(picks.get(k), list) for k in ("recent", "prior")):
+            raise ValueError
+    except ValueError as exc:
+        raise ContextError("로컬 AI가 문장 번호를 반환하지 않았습니다. 다시 시도하세요.") from exc
+
+    def selected(rows: list[str], key: str, limit: int) -> str:
+        numbers = {n for n in picks[key] if type(n) is int and 1 <= n <= len(rows)}
+        return "\n".join(f"- {quote(rows[n-1])}" for n in sorted(numbers)[:limit])
+
+    # 짧은 자료는 전부 표시해 한두 건의 누락 때문에 합의나 사실이 바뀌지 않게 한다.
+    if len(new) <= 5:
+        picks["recent"] = list(range(1, len(new) + 1))
+    recent = selected(new, "recent", 5)
+    if not recent:
+        raise ContextError("추천한 번호가 원문과 일치하지 않습니다. 짧은 구간으로 다시 시도하세요.")
+    prior = selected(old, "prior", 3) or "대조할 이전 발언을 고르지 못했습니다."
+    addition = f"### 자료 발췌 · {quote(source)}\n\n{recent}"
+    base = previous.strip() if previous.strip() != EMPTY_CONTEXT.strip() else "# 대상자 누적 맥락"
+    if style == "구조형":
+        if not all(title in base for title in REQUIRED_HEADINGS):
+            base = base + "\n\n" + STRUCTURED_EMPTY_CONTEXT.split("\n", 1)[1].strip()
+        heading = "## 개입 이력(연대기)"
+        result = base.replace(heading, heading + "\n\n" + addition + "\n", 1)
+    else:
+        result = base + "\n\n" + addition
+    review = (
+        "## 이전 기록 발췌\n" + prior + "\n\n## 새 자료 발췌\n" + recent
+        + "\n\n## 담당자 확인 질문\n요청이나 합의가 실제로 달라졌나요? 당사자의 표현과 확인된 사실을 구분했나요?"
+        + "\n\n이전 기록의 마지막 25문장에서 비교 후보를 찾았습니다. 변화 여부는 원문으로 확인하세요."
+    ) if compare else ""
+    return _validate_generated_context(result, style), review
+
+
 def prepare_context_update(
     subject_dir: str | Path,
     new_text: str,
@@ -329,13 +419,20 @@ def prepare_context_update(
         f"<기존_누적_맥락>\n{redacted_current}\n</기존_누적_맥락>\n\n"
         f"<새_자료 출처=\"{redacted_label}\">\n{redacted_new}\n</새_자료>"
     )
-    change_review = (
-        _review_context_change(redactor, current, new_text, source_label.strip() or "출처 미상", provider)
-        if generate_change_review
-        else ""
-    )
-    generated = _strip_fence(llm_client.analyze_text(provider, payload, instructions))
-    proposed_context = _validate_generated_context(redactor.restore(generated), context_style)
+    if llm_client.provider_name(provider) == "ollama":
+        generated, change_review = _local_context(
+            provider, redacted_current, redacted_new, redacted_label, context_style, generate_change_review
+        )
+        proposed_context = redactor.restore(generated)
+        change_review = redactor.restore(change_review)
+    else:
+        change_review = (
+            _review_context_change(redactor, current, new_text, source_label.strip() or "출처 미상", provider)
+            if generate_change_review
+            else ""
+        )
+        generated = _strip_fence(llm_client.analyze_text(provider, payload, instructions))
+        proposed_context = _validate_generated_context(redactor.restore(generated), context_style)
     return {
         "제안시각": datetime.now().astimezone().isoformat(timespec="seconds"),
         "기준맥락해시": _context_hash(current),

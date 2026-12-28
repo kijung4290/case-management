@@ -11,7 +11,7 @@ from typing import Any
 
 import streamlit as st
 
-from scripts import backup_manager, context_manager, document_manager, llm_client, vision, workflow_manager
+from scripts import consultation_ui, backup_manager, context_manager, document_manager, llm_client, vision, workflow_manager
 from scripts.extractors import SUPPORTED_EXTENSIONS, extract_file
 
 
@@ -273,18 +273,31 @@ def _sidebar_navigation() -> str:
     )
 
 
+def _provider_selector() -> str:
+    names = {"ollama": "이 PC · Qwen 2.5 1.5B", "ollama-4b": "이 PC · Qwen 3 4B",
+             "gemini": "외부 · Gemini", "openai": "외부 · OpenAI"}
+    with st.sidebar.expander("AI 설정"):
+        choice = st.selectbox("사용할 AI", tuple(names), format_func=names.get, key="ai_choice")
+        if choice in llm_client.LOCAL_MODELS:
+            st.caption("Ollama로 이 PC에서만 텍스트를 처리합니다. 실패해도 외부 AI로 전환하지 않습니다.")
+        else:
+            st.warning("외부 AI입니다. 실제 상담 자료는 보내지 마세요. 가상 자료로만 사용하세요.")
+    st.sidebar.caption("선택한 AI · " + names[choice])
+    return choice
+
+
+def _analysis_label(provider: str, material: str) -> str:
+    if provider in llm_client.LOCAL_MODELS:
+        return f"{material}을 이 PC의 Ollama로 분석합니다."
+    return f"가상 자료임을 확인하고 {material}을 외부 {provider}로 보내는 데 동의합니다."
+
+
 def _select_subject() -> tuple[Path | None, str]:
     subjects = context_manager.list_subjects()
     if not subjects:
         st.sidebar.info("먼저 새 대상자를 만드세요.")
         _create_subject_form()
-        with st.sidebar.expander("AI 설정"):
-            provider_name = st.selectbox(
-                "사용할 AI",
-                ("gemini", "openai"),
-                format_func=lambda value: "Gemini" if value == "gemini" else "OpenAI",
-            )
-        return None, provider_name
+        return None, _provider_selector()
     search = st.sidebar.text_input(
         "대상자 찾기",
         placeholder="이름 또는 사례번호",
@@ -304,18 +317,7 @@ def _select_subject() -> tuple[Path | None, str]:
     selected = st.sidebar.selectbox("현재 대상자", filtered, index=index, format_func=_subject_caption)
     st.session_state["selected_subject"] = selected.name
     _create_subject_form()
-    with st.sidebar.expander("AI 설정"):
-        provider_name = st.selectbox(
-            "사용할 AI",
-            ("gemini", "openai"),
-            format_func=lambda value: "Gemini" if value == "gemini" else "OpenAI",
-        )
-        st.caption("AI는 선택한 작업에서 동의한 뒤에만 호출됩니다.")
-    st.sidebar.markdown(
-        '<div class="case-privacy">🔒 실제 사례자료는 이 컴퓨터에만 저장됩니다.</div>',
-        unsafe_allow_html=True,
-    )
-    return selected, provider_name
+    return selected, _provider_selector()
 
 
 def _render_history(subject: Path) -> None:
@@ -336,10 +338,10 @@ def _render_history(subject: Path) -> None:
 
 def _case_header(subject: Path) -> None:
     info = context_manager.load_subject_info(subject)
-    consultations = workflow_manager.list_consultations(subject)
+    consultations = workflow_manager.list_consultations(subject, newest_first=True)
     actions = workflow_manager.list_actions(subject)
     open_actions = [item for item in actions if str(item.get("status", "open")) not in {"completed", "cancelled"}]
-    latest = consultations[-1] if consultations else {}
+    latest = consultations[0] if consultations else {}
     last_contact = _record_value(latest, "consulted_at", "상담일시", "date")
     next_contact = _record_value(latest, "next_contact_date", "다음상담일")
     status = str(info.get("사례상태") or info.get("status") or "진행")
@@ -374,8 +376,11 @@ def _render_consultation_timeline(subject: Path, limit: int = 8) -> None:
     for record in records:
         consulted_at = _record_value(record, "consulted_at", "상담일시", "date")
         method = _record_value(record, "방식", "method", "상담방법", default="상담")
-        facts = _record_value(record, "confirmed_facts", "확인사실", "facts", default="확인된 사실 기록 없음")
+        facts = _record_value(record, "confirmed_facts", "확인사실", "facts")
         next_action = _record_value(record, "next_action", "다음행동")
+        if not facts:
+            facts = ("당사자 발언 · " + record["당사자발언"] if record.get("당사자발언")
+                     else record.get("합의내용") or "확인된 사실 기록 없음")
         action_html = f'<p><b>다음 행동</b> · {_escape(next_action)}</p>' if next_action else ""
         items.append(
             '<div class="case-thread-item">'
@@ -422,50 +427,46 @@ def _consultation_tab(subject: Path, provider_name: str) -> None:
         '<div class="case-slip"><strong>상담 직후 3분 기록</strong> · 사실과 관찰을 나눠 적고, 합의한 다음 행동을 남깁니다.</div>',
         unsafe_allow_html=True,
     )
-    with st.form(f"consultation_form_{subject.name}", clear_on_submit=True):
-        date_col, time_col, method_col = st.columns((1, 1, 1))
-        with date_col:
-            consulted_date = st.date_input("상담일", value=date.today())
-        with time_col:
-            consulted_time = st.time_input("상담시간", value=datetime.now().time().replace(second=0, microsecond=0))
-        with method_col:
-            method = st.selectbox("상담 방법", CONTACT_METHODS)
-        place_col, attendees_col = st.columns(2)
-        with place_col:
-            place = st.text_input("상담 장소", placeholder="예: 복지관 상담실")
-        with attendees_col:
-            attendees_raw = st.text_input("참석자", placeholder="쉼표로 구분")
-        client_words = st.text_area("당사자 주요 발언", height=110, placeholder="당사자가 직접 표현한 말과 욕구")
-        confirmed_facts = st.text_area("확인된 사실", height=120, placeholder="날짜, 사건, 서비스 이용 등 확인된 내용")
-        observation = st.text_area("담당자 관찰", height=100, placeholder="사실과 구분해 관찰 내용을 기록")
-        service_col, agreement_col = st.columns(2)
-        with service_col:
-            services_raw = st.text_area("제공·연계 서비스", height=95, placeholder="쉼표로 구분")
-        with agreement_col:
-            agreement = st.text_area("합의한 내용", height=95)
-        next_action = st.text_input("다음 행동", placeholder="예: 주거복지센터에 연계 가능 여부 확인")
-        due_enabled, next_contact_enabled = st.columns(2)
-        with due_enabled:
-            has_due = st.checkbox("다음 행동 기한 지정")
-            due_date = st.date_input("행동 기한", value=date.today() + timedelta(days=7), disabled=not has_due)
-        with next_contact_enabled:
-            has_next_contact = st.checkbox("다음 상담일 지정")
-            next_contact_date = st.date_input("다음 상담일", value=date.today() + timedelta(days=14), disabled=not has_next_contact)
-        consent = st.checkbox(
-            f"저장 후 이름 등 개인정보를 가린 기록을 {provider_name}로 보내 맥락 검토안을 만듭니다.",
-            key=f"consultation_ai_consent_{subject.name}_{provider_name}",
-        )
-        save_col, ai_col = st.columns(2)
-        with save_col:
-            save_only = st.form_submit_button("상담기록 저장", use_container_width=True)
-        with ai_col:
-            save_and_analyze = st.form_submit_button(
-                "저장하고 맥락 검토안 만들기",
-                type="primary",
-                disabled=not consent,
-                use_container_width=True,
-            )
-    if save_only or save_and_analyze:
+    version = f"consultation_version_{subject.name}"
+    prefix = f"consult_{subject.name}_{st.session_state.get(version, 0)}_"
+    notice = st.session_state.pop(f"contact_notice_{subject.name}", None)
+    if notice:
+        (st.warning if notice[0] else st.success)(notice[1])
+    consultation_ui.transcript_panel(prefix, provider_name)
+    date_col, time_col, method_col = st.columns(3)
+    consulted_date = date_col.date_input("상담일", value=date.today(), key=prefix + "date")
+    consulted_time = time_col.time_input("상담시간", value="now", key=prefix + "time", step=60)
+    method = method_col.selectbox("상담 방법", CONTACT_METHODS, key=prefix + "method")
+    place_col, attendees_col = st.columns(2)
+    place = place_col.text_input("상담 장소", placeholder="예: 복지관 상담실", key=prefix + "place")
+    attendees_raw = attendees_col.text_input("참석자", placeholder="쉼표로 구분", key=prefix + "people")
+    client_words = st.text_area("당사자 주요 발언", height=110, placeholder="당사자가 직접 표현한 말과 욕구", key=prefix + "words")
+    confirmed_facts = st.text_area("확인된 사실", height=120, placeholder="날짜, 사건, 서비스 이용 등 확인된 내용", key=prefix + "facts")
+    observation = st.text_area("담당자 관찰", height=100, placeholder="사실과 구분해 관찰 내용을 기록", key=prefix + "observed")
+    service_col, agreement_col = st.columns(2)
+    services_raw = service_col.text_area("제공·연계 서비스", height=95, placeholder="쉼표로 구분", key=prefix + "services")
+    agreement = agreement_col.text_area("합의한 내용", height=95, key=prefix + "agreement")
+    next_action = st.text_input("다음 행동", placeholder="예: 주거복지센터에 연계 가능 여부 확인",
+                                max_chars=500, key=prefix + "action")
+    due_col, next_col = st.columns(2)
+    due_date = due_col.date_input("행동 기한 (선택)", value=None, key=prefix + "due")
+    next_date = next_col.date_input("다음 상담일 (선택)", value=None, key=prefix + "next")
+    imported = bool(st.session_state.get(prefix + "imported"))
+    reviewed = not imported or st.checkbox("원문과 화자, 현재 대상자를 대조했습니다.", key=prefix + "checked")
+    local = provider_name in llm_client.LOCAL_MODELS
+    pending = bool(st.session_state.get(_pending_key(subject)))
+    if pending:
+        st.info("자료·맥락에 검토 중인 제안이 있어 이번에는 기록만 저장할 수 있습니다.")
+    if imported and not local:
+        st.info("전사문을 가져온 상담은 외부 AI로 분석할 수 없습니다. 왼쪽에서 이 PC 모델을 선택하세요.")
+    analyze = False
+    if not pending and (local or not imported):
+        analyze = st.checkbox("저장 후 맥락 검토안 만들기 · " + _analysis_label(provider_name, "상담기록과 기존 맥락"),
+                              key=prefix + "analyze_" + provider_name)
+    if st.button("상담기록 저장", type="primary", disabled=not reviewed, key=prefix + "save", use_container_width=True):
+        if not consulted_date or not consulted_time:
+            st.error("상담일과 시간을 입력하세요.")
+            return
         record = {
             "상담일시": datetime.combine(consulted_date, consulted_time).astimezone().isoformat(timespec="minutes"),
             "방식": method,
@@ -477,39 +478,32 @@ def _consultation_tab(subject: Path, provider_name: str) -> None:
             "제공서비스": [value.strip() for value in services_raw.split(",") if value.strip()],
             "합의내용": agreement.strip(),
             "다음행동": next_action.strip(),
-            "기한": due_date.isoformat() if has_due else "",
-            "다음상담일": next_contact_date.isoformat() if has_next_contact else "",
+            "기한": due_date.isoformat() if due_date else "",
+            "다음상담일": next_date.isoformat() if next_date else "",
         }
         try:
-            proposal = None
-            if save_and_analyze:
-                provider = llm_client.get_provider(provider_name)
-                proposal = context_manager.prepare_context_update(
-                    subject,
-                    _consultation_as_text(record),
-                    f"{consulted_date.isoformat()} {method} 상담기록",
-                    provider,
-                    input_type="구조화 상담기록",
-                    context_style="자유형",
-                    generate_change_review=True,
-                )
-            saved = workflow_manager.add_consultation(subject, record)
-            if next_action.strip():
-                workflow_manager.create_action(
-                    subject,
-                    next_action,
-                    due_date if has_due else None,
-                    source_consultation_id=str(saved.get("id", "")),
-                )
-            if proposal is not None:
+            workflow_manager.save_consultation_and_action(subject, record)
+        except (ValueError, workflow_manager.WorkflowError) as exc:
+            st.error(str(exc))
+            return
+        st.session_state[version] = st.session_state.get(version, 0) + 1
+        st.session_state.pop(prefix + "imported", None)
+        notice = (False, "상담기록과 다음 행동을 저장했습니다." if next_action.strip() else "상담기록을 저장했습니다.")
+        if analyze:
+            try:
+                with st.spinner("저장한 상담을 바탕으로 맥락을 검토하고 있습니다…"):
+                    proposal = context_manager.prepare_context_update(
+                        subject, _consultation_as_text(record), f"{consulted_date.isoformat()} {method} 상담기록",
+                        llm_client.get_provider(provider_name), input_type="구조화 상담기록",
+                        context_style="자유형", generate_change_review=True,
+                    )
                 st.session_state[_pending_key(subject)] = proposal
                 st.session_state[_editor_key(subject)] = proposal["제안맥락"]
-                st.success("상담기록을 저장하고 맥락 검토안을 만들었습니다. ‘자료·맥락’에서 확인하세요.")
-            else:
-                st.success("상담기록을 저장했습니다.")
-            st.rerun()
-        except (ValueError, workflow_manager.WorkflowError, llm_client.LLMError, context_manager.ContextError) as exc:
-            st.error(str(exc))
+                notice = (False, "상담기록을 저장했습니다. 자료·맥락에서 검토안을 확인하세요.")
+            except (ValueError, llm_client.LLMError, context_manager.ContextError) as exc:
+                notice = (True, f"상담기록은 저장했습니다. 맥락 검토안은 만들지 못했습니다. {exc}")
+        st.session_state[f"contact_notice_{subject.name}"] = notice
+        st.rerun()
 
     st.divider()
     st.subheader("상담 흐름")
@@ -525,7 +519,7 @@ def _render_actions(subject: Path, *, show_create: bool = True, limit: int | Non
                 due_col, assignee_col = st.columns(2)
                 with due_col:
                     has_due = st.checkbox("기한 지정", value=True, key=f"action_due_enabled_{subject.name}")
-                    due = st.date_input("기한", value=date.today() + timedelta(days=7), disabled=not has_due)
+                    due = st.date_input("기한", value=date.today() + timedelta(days=7), help="기한 지정에 체크하면 저장됩니다.")
                 with assignee_col:
                     assignee = st.text_input("담당자", value=str(info.get("담당자", "")))
                 notes = st.text_area("메모", height=80)
@@ -604,7 +598,7 @@ def _goals_services_tab(subject: Path) -> None:
                 with target_col:
                     target = st.text_input("목표 상태", placeholder="예: 주 5회")
                 has_review = st.checkbox("점검일 지정", value=True, key=f"goal_review_enabled_{subject.name}")
-                review_date = st.date_input("점검일", value=date.today() + timedelta(days=30), disabled=not has_review)
+                review_date = st.date_input("점검일", value=date.today() + timedelta(days=30), help="점검일 지정에 체크하면 저장됩니다.")
                 evidence = st.text_area("합의·근거", height=80, placeholder="상담일 또는 원본자료")
                 create_goal = st.form_submit_button("목표 저장", type="primary", use_container_width=True)
             if create_goal:
@@ -802,13 +796,15 @@ def _overview_tab(subject: Path) -> None:
 def _subject_workspace(subject: Path, provider_name: str) -> None:
     _case_header(subject)
     pending_mark = " ●" if st.session_state.get(_pending_key(subject)) else ""
-    overview_tab, consultation_tab, materials_tab, goals_tab, document_tab, chat_tab = st.tabs(
-        ("개요", "상담기록", f"자료·맥락{pending_mark}", "목표·서비스", "서류", "질문")
+    overview_tab, consultation_tab, change_tab, materials_tab, goals_tab, document_tab, chat_tab = st.tabs(
+        ("개요", "상담기록", "변화 추적", f"자료·맥락{pending_mark}", "목표·서비스", "서류", "질문")
     )
     with overview_tab:
         _overview_tab(subject)
     with consultation_tab:
         _consultation_tab(subject, provider_name)
+    with change_tab:
+        consultation_ui.change_tab(subject)
     with materials_tab:
         _materials_tab(subject, provider_name)
     with goals_tab:
@@ -834,10 +830,10 @@ def _service_plans_panel(subject: Path) -> None:
                     start_date = st.date_input("시작일", value=date.today())
                 with end_col:
                     has_end = st.checkbox("종료일 지정", key=f"service_end_enabled_{subject.name}")
-                    end_date = st.date_input("종료일", value=date.today() + timedelta(days=90), disabled=not has_end)
+                    end_date = st.date_input("종료일", value=date.today() + timedelta(days=90), help="종료일 지정에 체크하면 저장됩니다.")
                 with review_col:
                     has_service_review = st.checkbox("점검일 지정", value=True, key=f"service_review_enabled_{subject.name}")
-                    next_review = st.date_input("다음 점검일", value=date.today() + timedelta(days=30), disabled=not has_service_review)
+                    next_review = st.date_input("다음 점검일", value=date.today() + timedelta(days=30), help="다음 점검일 지정에 체크하면 저장됩니다.")
                 frequency = st.text_input("제공 빈도", placeholder="예: 주 1회")
                 notes = st.text_area("계획 메모", height=80)
                 create_service = st.form_submit_button("서비스 계획 저장", type="primary", use_container_width=True)
@@ -1050,34 +1046,39 @@ def _materials_tab(subject: Path, provider_name: str) -> None:
         st.caption("고정 목차 없이 삶의 흐름·관계·강점·변화를 자연스럽게 연결합니다. 사실과 제안 구분은 유지합니다.")
     else:
         st.caption("기본정보, 욕구·문제, 개입 이력, 개입방향, 확인 필요의 고정 목차를 유지합니다.")
+    local = provider_name in llm_client.LOCAL_MODELS
     generate_change_review = st.checkbox(
-        "이전 맥락과 비교해 상충·목표 변화·새 위험·진전을 검토",
+        "기존 맥락과 새 자료에서 비교할 문장 찾기" if local else "이전 맥락과 비교해 상충·목표 변화·새 위험·진전을 검토",
         value=True,
-        help="맥락 갱신과 별도로 AI 비교 분석을 한 번 더 호출합니다. 제안은 자동 확정되지 않습니다.",
+        help="담당자가 확인 후 반영합니다.",
     )
-    if generate_change_review:
+    if local:
+        st.caption("최근 맥락에서 최대 25문장을 대조하고 새 자료에서 최대 5문장을 발췌합니다. 확인 후 항목을 정리해 주세요.")
+    elif generate_change_review:
         st.caption("자료 1건마다 AI를 2회 호출합니다: 누적 맥락 갱신 1회 + 변화 검토 1회.")
     uploads = st.file_uploader(
         "서류 또는 이미지",
         type=UPLOAD_EXTENSIONS,
-        accept_multiple_files=True,
+        accept_multiple_files=True, key=f"materials_{subject.name}",
         help="PDF, DOCX, XLSX, HWPX, HWP, RTF, TXT, 이미지 등을 지원합니다.",
     )
     direct_text = st.text_area(
-        "상담내용 또는 자유 메모 직접 입력",
+        "상담내용 또는 자유 메모 직접 입력", key=f"direct_{subject.name}",
         height=180,
         placeholder="상담일시와 확인된 사실을 입력하세요. 자료 속 추측과 사실은 구분해 주세요.",
     )
     has_visual = any(Path(upload.name).suffix.lower() in vision.IMAGE_EXTENSIONS for upload in uploads)
     # PDF는 로컬 추출 결과가 없을 때만 이미지 원본을 전송할 수 있다.
     has_pdf = any(Path(upload.name).suffix.lower() == ".pdf" for upload in uploads)
-    if has_visual or has_pdf:
+    if (has_visual or has_pdf) and provider_name in llm_client.LOCAL_MODELS:
+        st.info("로컬 AI는 글자가 있는 PDF만 읽습니다. 이미지나 스캔 PDF의 내용은 텍스트로 입력하세요.")
+    elif has_visual or has_pdf:
         st.warning(
             "이미지와 스캔 PDF는 로컬에서 글자를 비식별화할 수 없어 이미지 원본이 비전 API로 전송될 수 있습니다. "
             "기관의 개인정보 처리 기준과 제공자 보존 정책을 먼저 확인하세요."
         )
     consent = st.checkbox(
-        f"이름 등 개인정보를 가린 사례 내용을 {provider_name}로 보내 분석하는 데 동의합니다.",
+        _analysis_label(provider_name, "선택한 자료와 기존 맥락"),
         key=f"material_consent_{subject.name}_{provider_name}",
     )
     has_pending = bool(st.session_state.get(_pending_key(subject)))
@@ -1147,7 +1148,7 @@ def _materials_tab(subject: Path, provider_name: str) -> None:
 def _chat_tab(subject: Path, provider_name: str) -> None:
     st.caption("답변은 현재 맥락만 근거로 합니다. 최종 개입 판단은 담당자가 원문과 대조해 결정하세요.")
     consent = st.checkbox(
-        f"이름 등 개인정보를 가린 대상자 맥락과 질문을 {provider_name}로 보내는 데 동의합니다.",
+        _analysis_label(provider_name, "상담·업무 기록, 맥락과 질문"),
         key=f"chat_consent_{subject.name}_{provider_name}",
     )
     history_key = f"chat_{subject.name}_{provider_name}"
@@ -1261,12 +1262,12 @@ def _document_tab(subject: Path, provider_name: str) -> None:
         with end_col:
             period_end = st.date_input("종료일", value=date.today())
     additional = st.text_area(
-        "추가 작성 요청 (선택)",
+        "추가 작성 요청 (선택)", key=f"additional_{subject.name}",
         height=110,
         placeholder="예: 당사자의 강점과 최근 변화가 잘 드러나게 작성",
     )
     consent = st.checkbox(
-        f"이름 등 개인정보를 가린 승인 맥락과 서류 양식을 {provider_name}로 보내는 데 동의합니다.",
+        _analysis_label(provider_name, "승인 맥락과 서류 양식"),
         key=f"document_consent_{subject.name}_{provider_name}",
     )
     has_pending = bool(st.session_state.get(_document_pending_key(subject)))
@@ -1391,6 +1392,7 @@ def _backup_settings_page(subject: Path | None) -> None:
         "백업 파일에는 개인정보가 포함됩니다. 충분히 긴 암호를 사용하고 기관에서 승인한 저장매체로만 이동하세요. "
         "백업 암호는 파일과 같은 곳에 보관하지 마세요."
     )
+    st.caption(f"로컬 자료 저장 위치 · {context_manager.SUBJECT_ROOT}")
     export_tab, import_tab, case_tab = st.tabs(("암호화 내보내기", "암호화 가져오기", "대상자 설정"))
     with export_tab:
         if subject is None:

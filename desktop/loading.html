@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>사례 맥락 기록실</title>
+  <style>
+    :root {
+      --ink: #17323a;
+      --muted: #5e716e;
+      --green: #2f6855;
+      --paper: #f7faf8;
+      --line: #c8d5d1;
+    }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      height: 100%;
+      background: var(--paper);
+      color: var(--ink);
+      font-family: "Pretendard", "Noto Sans KR", "Malgun Gothic", sans-serif;
+      display: grid;
+      place-items: center;
+    }
+    .card {
+      width: min(440px, 88vw);
+      background: #ffffff;
+      border: 1px solid var(--line);
+      border-radius: 18px;
+      padding: 36px 32px;
+      text-align: center;
+      box-shadow: 0 12px 32px rgba(23, 50, 58, 0.07);
+    }
+    .badge {
+      display: inline-block;
+      font-size: 12px;
+      font-weight: 700;
+      letter-spacing: 0.08em;
+      color: var(--green);
+      background: #ddeae5;
+      padding: 5px 12px;
+      border-radius: 999px;
+      margin-bottom: 14px;
+    }
+    h1 {
+      margin: 0 0 8px;
+      font-size: 24px;
+      letter-spacing: -0.03em;
+    }
+    p {
+      margin: 0 0 24px;
+      color: var(--muted);
+      font-size: 14px;
+      line-height: 1.6;
+    }
+    .spinner {
+      width: 34px;
+      height: 34px;
+      margin: 0 auto 12px;
+      border: 3px solid #ddeae5;
+      border-top-color: var(--green);
+      border-radius: 50%;
+      animation: spin 0.9s linear infinite;
+    }
+    .hint {
+      font-size: 12px;
+      color: var(--muted);
+    }
+    @keyframes spin {
+      to { transform: rotate(360deg); }
+    }
+  </style>
+</head>
+<body>
+  <main class="card">
+    <div class="badge">LOCAL CASE WORKSPACE</div>
+    <h1>사례 맥락 기록실</h1>
+    <p>이 PC에서만 동작하는 사례관리 기록실을 준비하고 있습니다.<br />잠시만 기다려 주세요.</p>
+    <div class="spinner" aria-hidden="true"></div>
+    <div class="hint">대상자 자료는 외부로 전송되지 않고 이 PC에 보관됩니다.</div>
+  </main>
+</body>
+</html>

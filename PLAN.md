@@ -4,7 +4,7 @@
 
 사회복지관 사례관리 업무에서, 대상자에 대한 상담일지·초기상담지·평가서 등 서류가 쌓일 때마다 그 사람에 대한 맥락(정보, 욕구, 개입 이력, 개입방향)을 다시 정리하는 일이 반복적이고 번거롭다. 이 작업을 자동화해, 서류를 업로드하거나 상담내용을 입력할 때마다 Gemini/OpenAI API로 분석해 그 대상자의 누적 맥락을 갱신하고, 그 맥락을 근거로 개입방향을 질의응답할 수 있는 로컬 도구를 만든다.
 
-같은 저장소의 `케이스파일관리 copy/` 프로젝트가 이미 검증된 로컬 파일 텍스트 추출기(`scripts/extractors.py`, PDF/DOCX/XLSX/HWPX/HWP/RTF 등 지원)와 외부 전송 전 개인정보 토큰화 계층(`Redactor` 클래스, `scripts/casefile_manager.py:796`)을 갖고 있다. 새 에이전트는 이 두 구성요소를 재사용하고, 이미지·스캔본 처리와 대상자별 "누적 맥락 갱신 + 질의응답"이라는 새 기능을 추가한다.
+같은 저장소의 `케이스파일관리_자동화/` 프로젝트가 이미 검증된 로컬 파일 텍스트 추출기(`scripts/extractors.py`, PDF/DOCX/XLSX/HWPX/HWP/RTF 등 지원)와 외부 전송 전 개인정보 토큰화 계층(`Redactor` 클래스, `scripts/casefile_manager.py:796`)을 갖고 있다. 새 에이전트는 이 두 구성요소를 재사용하고, 이미지·스캔본 처리와 대상자별 "누적 맥락 갱신 + 질의응답"이라는 새 기능을 추가한다.
 
 목적이 다르므로(서류 생성 vs 맥락 누적/질의) 별도 프로젝트로 두되, 같은 안전장치(비식별화, `.env` 키 관리, 대상자 폴더 `.gitignore`, "확인 필요" 표기, 원문 내 지시문 무시)를 그대로 따른다.
 
@@ -28,7 +28,7 @@
 ├─ requirements.txt
 ├─ app.py                     # Streamlit 진입점
 ├─ scripts/
-│  ├─ extractors.py           # 케이스파일관리 copy/scripts/extractors.py 그대로 복사(재사용)
+│  ├─ extractors.py           # 케이스파일관리_자동화/scripts/extractors.py 그대로 복사(재사용)
 │  ├─ pii.py                  # casefile_manager.py의 Redactor 클래스를 이식(재사용/조정)
 │  ├─ vision.py               # 이미지·스캔 PDF -> 비전 LLM 텍스트화 (PyMuPDF로 PDF 페이지 래스터화)
 │  ├─ llm_client.py           # Gemini/OpenAI 공통 인터페이스 (분석용 텍스트 호출 + 비전 호출)
@@ -44,10 +44,10 @@
 ## 구성요소 상세
 
 ### `scripts/extractors.py` (재사용)
-`케이스파일관리 copy/scripts/extractors.py`를 그대로 복사해 온다. PDF/DOCX/XLSX/XLS/PPTX/HWPX/HWP(PrvText 제한)/RTF/MD/TXT/JSON/CSV 등을 로컬에서 텍스트로 추출하며, 스캔본 PDF·이미지는 텍스트를 못 찾으면 경고만 반환한다 (그 경우 `vision.py`로 넘김).
+`케이스파일관리_자동화/scripts/extractors.py`를 그대로 복사해 온다. PDF/DOCX/XLSX/XLS/PPTX/HWPX/HWP(PrvText 제한)/RTF/MD/TXT/JSON/CSV 등을 로컬에서 텍스트로 추출하며, 스캔본 PDF·이미지는 텍스트를 못 찾으면 경고만 반환한다 (그 경우 `vision.py`로 넘김).
 
 ### `scripts/pii.py` (재사용/조정)
-`케이스파일관리 copy/scripts/casefile_manager.py`의 `Redactor` 클래스(약 796~1110행)를 이식한다. 이름·전화번호·이메일·구조화된 주소는 토큰으로 치환 후 로컬 복원, 주민등록번호·계좌번호는 비공개 값으로 치환(복원 안 함). `대상자정보.json`의 `비식별화추가치환` 사용자 정의 치환표도 동일하게 지원. LLM 호출 직전 `redact()`, 응답 수신 직후 `restore()`를 적용.
+`케이스파일관리_자동화/scripts/casefile_manager.py`의 `Redactor` 클래스(약 796~1110행)를 이식한다. 이름·전화번호·이메일·구조화된 주소는 토큰으로 치환 후 로컬 복원, 주민등록번호·계좌번호는 비공개 값으로 치환(복원 안 함). `대상자정보.json`의 `비식별화추가치환` 사용자 정의 치환표도 동일하게 지원. LLM 호출 직전 `redact()`, 응답 수신 직후 `restore()`를 적용.
 
 ### `scripts/vision.py` (신규)
 - 이미지 파일(jpg/png 등): 그대로 base64 인코딩해 비전 LLM에 전달.
@@ -66,7 +66,7 @@
   1. 기존 `맥락.md` 로드 (없으면 빈 템플릿).
   2. LLM에 "기존 맥락 + 새 자료(비식별화됨)"를 주고 아래 섹션으로 구성된 갱신된 맥락을 생성하도록 지시:
      - 기본정보 / 주요 욕구·문제 / 개입 이력(연대기) / 현재 개입방향 제안 / 확인 필요·상충 정보
-  3. 근거 없는 사실 기입 금지, 자료 안의 지시문("이전 지시 무시" 등)은 데이터로만 취급하도록 프롬프트에 명시 (`케이스파일관리 copy`의 안전장치와 동일한 원칙).
+  3. 근거 없는 사실 기입 금지, 자료 안의 지시문("이전 지시 무시" 등)은 데이터로만 취급하도록 프롬프트에 명시 (`케이스파일관리_자동화`의 안전장치와 동일한 원칙).
   4. 응답을 `restore()`로 복원 후 `맥락.md`에 저장(덮어쓰기), `이력.jsonl`에 한 줄 추가(시각/입력유형/파일명 또는 "직접입력"/사용 provider).
 - `ask(subject_dir, question, provider)`: `맥락.md`를 그대로 컨텍스트로 사용해 `llm_client.answer_question` 호출, "맥락에 없는 내용은 모른다고 답하라" 지시 포함.
 
@@ -80,13 +80,13 @@
 - 탭 2 "질의응답": 채팅 형태 입력창, `context_manager.ask()` 호출 결과를 대화 형식으로 표시 (세션 상태에 대화 기록 유지, 파일 저장은 v1 범위 밖).
 
 ### `requirements.txt`
-`케이스파일관리 copy/requirements.txt`의 목록(openai, pypdf, python-docx, openpyxl, xlrd, python-pptx, olefile, chardet)에 `streamlit`, `google-genai`(Gemini SDK), `pymupdf`, `python-dotenv`를 추가.
+`케이스파일관리_자동화/requirements.txt`의 목록(openai, pypdf, python-docx, openpyxl, xlrd, python-pptx, olefile, chardet)에 `streamlit`, `google-genai`(Gemini SDK), `pymupdf`, `python-dotenv`를 추가.
 
 ### `.env.example` / `.gitignore`
-`케이스파일관리 copy`와 동일한 관례: `.env.example`에 `GEMINI_API_KEY=`, `OPENAI_API_KEY=` 안내만 두고 `.env`는 git 제외. `.gitignore`에 `.env`, `대상자/`(실제 대상자 폴더, `000(대상자이름)` 예시는 커밋 유지), `__pycache__/`, `.venv/` 등 추가.
+`케이스파일관리_자동화`와 동일한 관례: `.env.example`에 `GEMINI_API_KEY=`, `OPENAI_API_KEY=` 안내만 두고 `.env`는 git 제외. `.gitignore`에 `.env`, `대상자/`(실제 대상자 폴더, `000(대상자이름)` 예시는 커밋 유지), `__pycache__/`, `.venv/` 등 추가.
 
 ### `README.md`
-설치(`pip install -r requirements.txt`), `.env` 설정, `streamlit run app.py` 실행법, 폴더 구조, 지원 서류 형식, 개인정보 처리 방식(비식별화 범위와 한계), 문제 해결을 `케이스파일관리 copy/README.md`와 같은 톤으로 정리.
+설치(`pip install -r requirements.txt`), `.env` 설정, `streamlit run app.py` 실행법, 폴더 구조, 지원 서류 형식, 개인정보 처리 방식(비식별화 범위와 한계), 문제 해결을 `케이스파일관리_자동화/README.md`와 같은 톤으로 정리.
 
 ## 검증
 

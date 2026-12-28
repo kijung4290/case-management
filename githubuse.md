@@ -4,7 +4,8 @@
 
 - GitHub 저장소: <https://github.com/kijung4290/case-management>
 - 기본 브랜치: `main`
-- 저장소 공개 범위: 비공개(Private)
+- 저장소 공개 범위: 공개(Public) — 로그인 없는 자동 설치·자동 업데이트 지원
+- 자동 배포: `main` 브랜치에 코드를 푸시하면 GitHub Actions가 테스트·Windows 설치 파일(`CaseManagement-Setup-x.x.x.exe`)·차등 업데이트 파일(`latest.yml`, `.blockmap`)을 자동으로 빌드해 릴리스합니다. (실제 대상자 폴더와 `.env`는 `.gitignore`로 영구 제외됩니다.)
 
 ## 1. 가장 중요한 원칙
 
